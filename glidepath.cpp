@@ -4632,6 +4632,60 @@ static void PatchDevice(ID3D12Device* dev, const char* how)
     if (t) CloseHandle(t); else dev->Release();
 }
 
+// GLIDEPATH 0.4.1: Unreal Engine makes a throwaway test device on every graphics adapter at
+// startup, then the real one. Latching onto the first left the fix on the wrong device for
+// the whole session (Hellblade II, 2026-12-01): first the Ryzen's integrated Radeon, then -
+// with that skipped - one of the three extra entries Windows listed for the same RTX 4090
+// (four "RTX 4090" adapters, each its own LUID); the game used adapter 0. Stand-ins never
+// applied, and preloaded pipelines built on a test device could have been handed to the
+// game's. So: when adapter 0 (the primary GPU) is a discrete GPU (4 GB+ of its own memory),
+// only a device on adapter 0 is taken; otherwise (laptops: the integrated GPU first) a device
+// on an integrated (UMA) GPU is skipped while a bigger GPU is in the PC.
+static bool SkipIntegratedDevice(ID3D12Device* dev)
+{
+    typedef HRESULT (WINAPI* PFN_CF1)(REFIID, void**);
+    PFN_CF1 cf = (PFN_CF1)GetProcAddress(LoadLibraryA("dxgi.dll"), "CreateDXGIFactory1");
+    IDXGIFactory1* f = NULL;
+    if (!cf || FAILED(cf(IID_PPV_ARGS(&f))) || !f) return false;
+    LUID mine = dev->GetAdapterLuid();
+    SIZE_T mineMem = 0, bigMem = 0, firstMem = 0;
+    char mineName[128] = "the software renderer", bigName[128] = "", firstName[128] = "";
+    LUID first = {};
+    bool haveFirst = false, mineIsFirst = false;
+    IDXGIAdapter1* a = NULL;
+    for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; ++i)
+    {
+        DXGI_ADAPTER_DESC1 d;
+        if (SUCCEEDED(a->GetDesc1(&d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+        {
+            char n[128]; WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, n, sizeof(n), NULL, NULL);
+            bool isMine = d.AdapterLuid.LowPart == mine.LowPart && d.AdapterLuid.HighPart == mine.HighPart;
+            if (!haveFirst)
+            {
+                haveFirst = true; first = d.AdapterLuid; firstMem = d.DedicatedVideoMemory;
+                strcpy_s(firstName, sizeof(firstName), n); mineIsFirst = isMine;
+            }
+            if (isMine) { mineMem = d.DedicatedVideoMemory; strcpy_s(mineName, sizeof(mineName), n); }
+            else if (d.DedicatedVideoMemory > bigMem) { bigMem = d.DedicatedVideoMemory; strcpy_s(bigName, sizeof(bigName), n); }
+        }
+        a->Release();
+    }
+    f->Release();
+    if (haveFirst && firstMem >= (4ull << 30))
+    {
+        if (mineIsFirst) return false;
+        Log("setup: a device on another adapter (%s, %08lX:%08lX) skipped - waiting for the game's device on the primary GPU (%s, %08lX:%08lX)",
+            mineName, (unsigned long)mine.HighPart, (unsigned long)mine.LowPart, firstName, (unsigned long)first.HighPart, (unsigned long)first.LowPart);
+        return true;
+    }
+    D3D12_FEATURE_DATA_ARCHITECTURE arch = {};
+    if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch))) || !arch.UMA) return false;
+    bool skip = bigMem >= (4ull << 30) && bigMem > mineMem;
+    if (skip)
+        Log("setup: a device on the integrated GPU (%s) skipped - waiting for the game's device on %s", mineName, bigName);
+    return skip;
+}
+
 static HRESULT CreateDeviceBody(PFN_D3D12CreateDevice orig, const char* how, IUnknown* adapter, D3D_FEATURE_LEVEL fl, REFIID riid, void** pp)
 {
     if (!g_devicePatched)
@@ -4646,7 +4700,7 @@ static HRESULT CreateDeviceBody(PFN_D3D12CreateDevice orig, const char* how, IUn
         ID3D12Device* dev = NULL;
         if (SUCCEEDED(((IUnknown*)*pp)->QueryInterface(IID_PPV_ARGS(&dev))))
         {
-            PatchDevice(dev, how);
+            if (!SkipIntegratedDevice(dev)) PatchDevice(dev, how);
             dev->Release();
         }
     }

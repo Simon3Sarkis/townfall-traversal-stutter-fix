@@ -722,16 +722,22 @@ struct AsyncPso final : ID3D12PipelineState
         if (r == 0) delete this;
         return (ULONG)r;
     }
-    // GLIDEPATH 0.4.1: private data lives on the REAL pipeline. Mods that wrap D3D12
-    // (RE4RS) attach their own objects to pipelines with SetPrivateDataInterface and
-    // expect D3D12's own handling of them; kept on a stand-in, replacing one crashed
-    // RE4 inside D3D12Core (2026-12-01). So these wait for the real pipeline and pass
-    // the call on - the stand-in is then no faster than Option A for that pipeline.
-    // The stand-in's own store is used only if the real pipeline failed to build.
+    // GLIDEPATH 0.4.1: objects attached with SetPrivateDataInterface live on the REAL
+    // pipeline. Mods that wrap D3D12 (RE4RS) attach their own objects to pipelines and
+    // expect D3D12's own handling of them; kept on a stand-in, replacing one crashed RE4
+    // inside D3D12Core (2026-12-01). So that call waits for the real pipeline and passes
+    // it on. Names and plain data stay on the stand-in (no wait) and are looked up on the
+    // real pipeline first once it exists.
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* size, void* data) override
     {
-        if (ID3D12PipelineState* r = Wait()) return r->GetPrivateData(g, size, data);
         if (!size) return E_INVALIDARG;
+        if (state == 1 && real)
+        {
+            UINT keep = *size;
+            HRESULT hr = real->GetPrivateData(g, size, data);
+            if (hr != DXGI_ERROR_NOT_FOUND) return hr;
+            *size = keep;
+        }
         AcquireSRWLockShared(&pdLock);
         HRESULT hr = DXGI_ERROR_NOT_FOUND;
         for (auto& e : pd)
@@ -763,9 +769,10 @@ struct AsyncPso final : ID3D12PipelineState
     }
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT size, const void* data) override
     {
-        InterlockedIncrement(&s_aPrivate);
-        if (ID3D12PipelineState* r = Wait()) return r->SetPrivateData(g, size, data);
-        return Put(g, size, data, NULL);
+        HRESULT hr = Put(g, size, data, NULL);
+        if (g == WKPDID_D3DDebugObjectNameW || g == WKPDID_D3DDebugObjectName)
+            if (ID3D12PipelineState* r = (state == 1 ? real : NULL)) r->SetPrivateData(g, size, data);
+        return hr;
     }
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* unk) override
     {
@@ -776,9 +783,8 @@ struct AsyncPso final : ID3D12PipelineState
     HRESULT STDMETHODCALLTYPE SetName(LPCWSTR name) override
     {
         if (!name) return E_INVALIDARG;
-        InterlockedIncrement(&s_aPrivate);
-        if (ID3D12PipelineState* r = Wait()) return r->SetName(name);
         Put(WKPDID_D3DDebugObjectNameW, (UINT)((wcslen(name) + 1) * sizeof(wchar_t)), name, NULL);
+        if (ID3D12PipelineState* r = (state == 1 ? real : NULL)) r->SetName(name);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** pp) override
@@ -901,13 +907,15 @@ static DWORD WINAPI AsyncWorker(LPVOID)
         if (SUCCEEDED(hr) && real)
         {
             // the game's name (if it set one) goes on the real pipeline too
-            UINT n = 0;
-            if (SUCCEEDED(a->GetPrivateData(WKPDID_D3DDebugObjectNameW, &n, NULL)) && n)
-            {
-                std::vector<BYTE> nm(n);
-                if (SUCCEEDED(a->GetPrivateData(WKPDID_D3DDebugObjectNameW, &n, nm.data())))
-                    real->SetPrivateData(WKPDID_D3DDebugObjectNameW, n, nm.data());
-            }
+            // GLIDEPATH 0.4.1: read the stand-in's own store, never a->GetPrivateData - that one
+            // now waits for the real pipeline, i.e. for this thread (every stand-in stayed
+            // "compiling" forever; Hellblade II, 2026-12-01)
+            std::vector<BYTE> nm;
+            AcquireSRWLockShared(&a->pdLock);
+            for (auto& e : a->pd)
+                if (e.g == WKPDID_D3DDebugObjectNameW && !e.unk) { nm = e.data; break; }
+            ReleaseSRWLockShared(&a->pdLock);
+            if (!nm.empty()) real->SetPrivateData(WKPDID_D3DDebugObjectNameW, (UINT)nm.size(), nm.data());
             Hold(a->key, real, true);
             InterlockedExchangePointer((void* volatile*)&a->real, real);
             InterlockedExchange(&a->state, 1);
