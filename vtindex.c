@@ -45,3 +45,17 @@ const int VT_CreatePipelineLibrary       = DEV(CreatePipelineLibrary);
 const int VT_CreatePipelineState         = DEV(CreatePipelineState);
 // GLIDEPATH: root signatures, for the pipeline recorder (pso.cpp)
 const int VT_CreateRootSignature         = DEV(CreateRootSignature);
+
+// GLIDEPATH: stand-in pipelines ([Shaders] Async, pso.cpp) - the command list calls
+// that take or use a pipeline, and the device call that takes an initial one
+#define LIST(f) (int)(offsetof(ID3D12GraphicsCommandList6Vtbl, f) / sizeof(void*))
+const int VT_CreateCommandList          = DEV(CreateCommandList);
+const int VT_L_Close                    = LIST(Close);
+const int VT_L_Reset                    = LIST(Reset);
+const int VT_L_ClearState               = LIST(ClearState);
+const int VT_L_DrawInstanced            = LIST(DrawInstanced);
+const int VT_L_DrawIndexedInstanced     = LIST(DrawIndexedInstanced);
+const int VT_L_SetPipelineState         = LIST(SetPipelineState);
+const int VT_L_ExecuteIndirect          = LIST(ExecuteIndirect);
+const int VT_L_DispatchMesh             = LIST(DispatchMesh);
+const int VT_L_Dispatch                 = LIST(Dispatch);

@@ -53,6 +53,20 @@
 //  buffers in batches of ~50 (15-17 ms frames). The size cap is now 16 MB,
 //  UPLOAD and READBACK buffers get their own pools, and blocks are made
 //  ahead of need on a background thread instead of mid-burst.
+//  0.3.0 (RESIDENT EVIL 4, RE Engine): RE Engine asks for most of its memory
+//  zero-filled (no CREATE_NOT_ZEROED). [Fix] SuballocateZeroed gives those a
+//  pool of their own whose pages are handed out once only, from blocks that
+//  are cleared when made; used-up empty blocks are swapped in the background.
+//  Also: LoadD3D12Early = 0 (a mod that is d3d12.dll loads first), the probe
+//  swapchain waits for the game's rendering, MaxPoolMB = 0 = automatic.
+//  0.3.1: zero-filled GPU-written textures ([Fix] ZeroedGpuWrittenTextures)
+//  and zero-filled upload buffers (pool ZUPLOAD) go to fresh pages too.
+//  0.3.2 (Lies of P, Unreal Engine 4): [UE] ConfigFolder may be relative to
+//  the exe's folder (starts with .), for games that keep Saved beside the game.
+//  0.4.0: stand-in pipelines ([Shaders] Async, AsyncCompute; pso.cpp) - a new
+//  pipeline compiles in the background while its draws/dispatches are skipped,
+//  instead of the game waiting (first-playthrough shader hitches). The last
+//  launch's log is kept as glidepath.last-launch.log.
 //
 //  Logging (glidepath.ini), ordered by detail as in Mouse Fix: 1 = what
 //  was hooked and any errors, then quiet. 2 = also a HITCH line per slow
@@ -99,7 +113,7 @@ static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), log
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.2.1";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
+static const char* MOD_VERSION = "0.4.0";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else
@@ -143,7 +157,7 @@ struct Config
     int  blockMB = 128;
     int  prewarmBlocks = 4;
     int  maxResourceKB = 16384;
-    int  maxPoolMB = 4096;
+    int  maxPoolMB = 0;    // GLIDEPATH: 0 = automatic, a share of the card's memory budget (SubAutoPoolMB)
     int  hostBlockMB = 32;
     int  maxHostPoolMB = 512;
     int  probe = 0;
@@ -152,6 +166,8 @@ struct Config
     int  maxFps = 0;
     int  raiseDirectQueue = 0;
     int  subGpuTextures   = 0;
+    int  subZeroedUavTex  = 0;   // GLIDEPATH: [Fix] ZeroedGpuWrittenTextures - zero-filled GPU-written textures into the ZEROED pool
+    int  subZeroed        = 0;   // GLIDEPATH: [Fix] SuballocateZeroed (read at launch) - zero-filled requests get their own pool
     int  raiseCopyQueue = 1;
     int  crashInfo = 1;
     int  fakeVramMB = 0;   // [Advanced] FakeVramMB: testing - leave the game about this much of the card (FillVram)
@@ -330,6 +346,25 @@ static const char* DEFAULT_INI =
 "; (read at launch) The most pipelines kept (each takes a little memory).\n"
 "MaxHeld = 60000\n"
 "\n"
+"; (read at launch) Stand-in pipelines (EXPERIMENTAL). A new graphics pipeline\n"
+"; the game needs mid-play is compiled in the background instead of the game\n"
+"; waiting for it (the shader hitch); what it draws appears a few frames late\n"
+"; the first time instead. Covers the shaders not recorded yet - a first\n"
+"; playthrough. Loading bursts longer than AsyncMaxQueue are made the normal\n"
+"; way. 1 = on, 0 = off (default)\n"
+"Async = 0\n"
+"; Compute pipelines too (EXPERIMENTAL, needs Async): their dispatches are\n"
+"; skipped until ready, which can show a brief glitch (a flash, a frame of\n"
+"; wrong lighting) instead of a hitch. 1 = on, 0 = off (default)\n"
+"AsyncCompute = 0\n"
+"; Indirect guard for compute stand-ins: while one compiles (and 250 ms after),\n"
+"; draws whose size the GPU works out (ExecuteIndirect) are held back - a\n"
+"; skipped compute pass may be what writes their size. 1 = on (default)\n"
+"AsyncComputeGuard = 1\n"
+"; Threads compiling them (0 = all processors but two, 4-32).\n"
+"AsyncThreads = 0\n"
+"AsyncMaxQueue = 256\n"
+"\n"
 "[Fix]\n"
 "\n"
 "; Most traversal stutter comes from the game asking Windows for hundreds of\n"
@@ -348,12 +383,28 @@ static const char* DEFAULT_INI =
 "; areas' uploads finish sooner. 1 = on (default), 0 = the game's priority\n"
 "RaiseCopyQueue = 1\n"
 "\n"
+"; (read at launch) Also take the requests for memory that must start out\n"
+"; zero-filled (RE Engine makes most of its new memory this way), in graphics\n"
+"; memory and in CPU-visible upload buffers. They get\n"
+"; their own blocks, cleared once when made; each page is handed out only\n"
+"; once, and used-up blocks are swapped for fresh ones in the background.\n"
+"; 1 = on, 0 = off (default)\n"
+"SuballocateZeroed = 0\n"
+"\n"
+"; (read at launch) With SuballocateZeroed, also take zero-filled textures the\n"
+"; GPU writes itself. Safe there: their pages have never been used, so they\n"
+"; hold no earlier resource's leftovers. 1 = on, 0 = off (default)\n"
+"ZeroedGpuWrittenTextures = 0\n"
+"\n"
 "; (read at launch) The large blocks in graphics memory: their size (MB,\n"
 "; 16-256), how many are made when the game starts (0-16), and the most they\n"
-"; may total (MB, 256-16384).\n"
+"; may total (MB, 256-16384; 0 = automatic: 40% of the memory budget Windows\n"
+"; gives the game, at least 1024 - about 9 GB on a 24 GB card, 3 GB on an\n"
+"; 8 GB one). Whatever the cap, no block is added while the card is over 90%\n"
+"; of its budget, and empty ones are given back above 95%.\n"
 "BlockMB = 128\n"
 "PrewarmBlocks = 4\n"
-"MaxPoolMB = 4096\n"
+"MaxPoolMB = 0\n"
 "\n"
 "; (read at launch) The largest single resource carved out of a block (KB,\n"
 "; 64-16384; never more than half a block).\n"
@@ -373,7 +424,8 @@ static const char* DEFAULT_INI =
 "\n"
 "[Advanced]\n"
 "\n"
-"; Write a log to glidepath.log (a fresh file every launch).\n"
+"; Write a log to glidepath.log (a fresh file every launch; the one before is\n"
+"; kept as glidepath.last-launch.log).\n"
 ";  0 = off, 1 = what was hooked and any errors,\n"
 ";  2 = (default) also a HITCH line per frame at least HitchMs long and a\n"
 ";      STATS line every 30 seconds, 3 = everything (large; for bug reports)\n"
@@ -492,6 +544,8 @@ static void ReadKeys(Config& c, const Config& fb, const char* ini, const char* f
     c.probe   = GetPrivateProfileIntA(adv, "Probe", fb.probe, ini) ? 1 : 0;
     c.raiseDirectQueue = GetPrivateProfileIntA(adv, "RaiseDirectQueue", fb.raiseDirectQueue, ini) ? 1 : 0;
     c.subGpuTextures   = GetPrivateProfileIntA(adv, "SuballocateGpuWrittenTextures", fb.subGpuTextures, ini) ? 1 : 0;
+    c.subZeroed        = GetPrivateProfileIntA(fix, "SuballocateZeroed", fb.subZeroed, ini) ? 1 : 0;
+    c.subZeroedUavTex  = GetPrivateProfileIntA(fix, "ZeroedGpuWrittenTextures", fb.subZeroedUavTex, ini) ? 1 : 0;
     c.raiseCopyQueue   = GetPrivateProfileIntA(fix, "RaiseCopyQueue", fb.raiseCopyQueue, ini) ? 1 : 0;
     c.crashInfo        = GetPrivateProfileIntA(adv, "CrashInfo", fb.crashInfo, ini);
     c.fakeVramMB       = GetPrivateProfileIntA(adv, "FakeVramMB", fb.fakeVramMB, ini);
@@ -518,8 +572,8 @@ static void ReadConfig(Config& c, const Config& fb)
     if (c.blockMB < 16 || c.blockMB > 256) c.blockMB = fb.blockMB;
     if (c.prewarmBlocks < 0 || c.prewarmBlocks > 16) c.prewarmBlocks = fb.prewarmBlocks;
     if (c.maxResourceKB < 64 || c.maxResourceKB > 16384) c.maxResourceKB = fb.maxResourceKB;
-    if (c.maxPoolMB < 256 || c.maxPoolMB > 16384) c.maxPoolMB = fb.maxPoolMB;
-    if (c.maxPoolMB < c.blockMB) c.maxPoolMB = c.blockMB;
+    if (c.maxPoolMB != 0 && (c.maxPoolMB < 256 || c.maxPoolMB > 16384)) c.maxPoolMB = fb.maxPoolMB;   // 0: automatic
+    if (c.maxPoolMB != 0 && c.maxPoolMB < c.blockMB) c.maxPoolMB = c.blockMB;
     if (c.hostBlockMB < 4 || c.hostBlockMB > 64) c.hostBlockMB = fb.hostBlockMB;
     if (c.maxHostPoolMB < 16 || c.maxHostPoolMB > 2048) c.maxHostPoolMB = fb.maxHostPoolMB;
     if (c.maxHostPoolMB < c.hostBlockMB) c.maxHostPoolMB = c.hostBlockMB;
@@ -739,6 +793,12 @@ static void LogWriteAt(LONGLONG stampTicks, const char* fmt, va_list ap)
         char prev[MAX_PATH];   // the last launch's, if it rolled
         PreviousLogPath(prev, sizeof(prev));
         DeleteFileA(prev);
+        // GLIDEPATH 0.4: the last launch's log is kept as glidepath.last-launch.log, so a
+        // quick relaunch doesn't lose the session that mattered
+        char last[MAX_PATH];
+        strncpy_s(last, sizeof(last), g_files.logPath, _TRUNCATE);
+        if (char* dot = strrchr(last, '.')) _snprintf_s(dot, last + sizeof(last) - dot, _TRUNCATE, ".last-launch.log");
+        MoveFileExA(g_files.logPath, last, MOVEFILE_REPLACE_EXISTING);
         g_log.file = _fsopen(g_files.logPath, "w", _SH_DENYWR);
     }
     if (g_log.file)
@@ -988,6 +1048,11 @@ static PFN_ENQ  o_Enqueue;
 void SamplerSetLog(void (*fn)(const char*, ...));
 void SamplerInit(const char* ini, const char* dir);
 void SamplerOnHitch(LONGLONG frameEnd, LONGLONG frameTicks, double atMs);
+void UeConSetLog(void (*fn)(const char*, ...));   // uecon.cpp (experimental)
+void UeConInit(const char* ini);
+void InputSetLog(void (*fn)(const char*, ...));   // input.cpp: controller recorder/replayer (test automation)
+void InputInit(const char* ini, const char* dir);
+void InputOnFrame(double frameMs, long creates);
 
 // ----------------------------------------------------------------------------
 // Pipelines and command allocators: timed and counted, never changed. A
@@ -1181,8 +1246,16 @@ struct SubBlock
     struct { UINT prio, count; } prios[8];    // the priorities the game set on residents, and how many each
     UINT        overflowMax;                  // the highest of any further values, until the block empties
     UINT        applied;                      // what the heap is set to (0: never set - D3D12's default, NORMAL)
+    UINT        bump;                         // GLIDEPATH, ZEROED pool: pages handed out so far; only pages from here on are still zero
 };
-enum PoolId { POOL_DEFAULT, POOL_UPLOAD, POOL_READBACK, POOL_COUNT };
+// GLIDEPATH: ZEROED - for games that ask for zero-filled memory (no CREATE_NOT_ZEROED; RE Engine
+// does, for most of its resources). Its blocks are made zero-filled and only hand out pages never
+// used before (SubBlock::bump), so every resource gets zeroed memory as it asked; a block that is
+// used up and empty goes back to Windows (SubGiveBack) and a fresh one is made ahead of need.
+enum PoolId { POOL_DEFAULT, POOL_UPLOAD, POOL_READBACK, POOL_ZEROED, POOL_ZUPLOAD, POOL_COUNT };
+static bool SubIsZeroed(const SubPool* p);   // below, once g_sub exists
+// A block's pages its pool can still hand out: free ones, or for ZEROED only never-used ones.
+static UINT SubBlockAvail(const SubBlock* b);
 struct SubPool
 {
     const char*      name;
@@ -1219,21 +1292,57 @@ struct SubState
     bool           heldLogged = false;                // "not growing" said once per stretch near the budget
 };
 static SubState g_sub;
+static bool SubIsZeroed(const SubPool* p) { return p == &g_sub.pools[POOL_ZEROED] || p == &g_sub.pools[POOL_ZUPLOAD]; }
+static UINT SubBlockAvail(const SubBlock* b) { return SubIsZeroed(b->pool) ? b->pages - b->bump : b->freePages; }
 
 // {7B3E6A51-2C4D-4F88-9A1E-5D2B8C0F4E17}: our tracker's private-data key
 static const GUID SUB_TRACKER_GUID = { 0x7b3e6a51, 0x2c4d, 0x4f88, { 0x9a, 0x1e, 0x5d, 0x2b, 0x8c, 0x0f, 0x4e, 0x17 } };
 
 struct SubSlot { SubBlock* block; UINT first, pages; };
 
+// GLIDEPATH: MaxPoolMB = 0 - the GPU pool's cap is a share of the card's memory
+// budget (what Windows lets the game use), so it fits the card: RE4 filled a
+// fixed 4 GB cap in two minutes on a 24 GB card, and the same 4 GB would
+// crowd an 8 GB one. The 90% / 95% budget guard (SubBudgetRoom, SubGiveBack)
+// still applies on top of it.
+static const double SUB_AUTO_SHARE = 0.40;
+static const int    SUB_AUTO_MIN_MB = 1024, SUB_AUTO_MAX_MB = 16384;
+static char g_autoPoolNote[160] = "";
+
+static int SubAutoPoolMB()
+{
+    OpenAdapter();
+    DXGI_QUERY_VIDEO_MEMORY_INFO m = {};
+    if (!MemoryInfo(true, m) || !m.Budget)
+    {
+        _snprintf_s(g_autoPoolNote, sizeof(g_autoPoolNote), _TRUNCATE, "the card's budget isn't known - 4096 MB");
+        return 4096;
+    }
+    int budget = (int)(m.Budget >> 20);
+    int mb = (int)(budget * SUB_AUTO_SHARE);
+    if (mb < SUB_AUTO_MIN_MB) mb = SUB_AUTO_MIN_MB;
+    if (mb > SUB_AUTO_MAX_MB) mb = SUB_AUTO_MAX_MB;
+    _snprintf_s(g_autoPoolNote, sizeof(g_autoPoolNote), _TRUNCATE, "%d MB = %.0f%% of a %d MB budget (%d-%d MB)",
+                mb, SUB_AUTO_SHARE * 100, budget, SUB_AUTO_MIN_MB, SUB_AUTO_MAX_MB);
+    return mb;
+}
+
 static void SubSetupPools()
 {
+    int defaultMaxMB = g_cfg.maxPoolMB ? g_cfg.maxPoolMB : SubAutoPoolMB();
     struct { const char* name; D3D12_HEAP_TYPE type; D3D12_HEAP_FLAGS flags; int blockMB, maxMB, prewarm; } def[POOL_COUNT] = {
         { "DEFAULT",  D3D12_HEAP_TYPE_DEFAULT,  D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
-          g_cfg.blockMB, g_cfg.maxPoolMB, g_cfg.prewarmBlocks },
+          g_cfg.blockMB, defaultMaxMB, g_cfg.prewarmBlocks },
         { "UPLOAD",   D3D12_HEAP_TYPE_UPLOAD,   D3D12_HEAP_FLAG_CREATE_NOT_ZEROED | D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
           g_cfg.hostBlockMB, g_cfg.maxHostPoolMB, 1 },
         { "READBACK", D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED | D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
           g_cfg.hostBlockMB, g_cfg.maxHostPoolMB, 1 },
+        // GLIDEPATH: zero-filled blocks (no CREATE_NOT_ZEROED); half the DEFAULT cap; nothing unless [Fix] SuballocateZeroed
+        { "ZEROED",   D3D12_HEAP_TYPE_DEFAULT,  D3D12_HEAP_FLAG_NONE,
+          g_cfg.blockMB, g_cfg.subZeroed ? defaultMaxMB / 2 : 0, g_cfg.subZeroed ? 1 : 0 },
+        // GLIDEPATH: the same for zero-filled CPU-visible upload buffers (RE4 makes these mid-play)
+        { "ZUPLOAD",  D3D12_HEAP_TYPE_UPLOAD,   D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+          g_cfg.hostBlockMB, g_cfg.subZeroed ? g_cfg.maxHostPoolMB / 2 : 0, g_cfg.subZeroed ? 1 : 0 },
     };
     for (int i = 0; i < POOL_COUNT; ++i)
     {
@@ -1381,9 +1490,19 @@ static bool SubAllocFrom(SubPool& p, UINT n, SubSlot& out, ID3D12Heap*& heap)
     for (LONG i = 0; i < p.count && !ok; ++i)
     {
         SubBlock* b = p.blocks[i];
-        if (b->freePages < n) continue;
-        int r = SubFindRun(b, n);
-        if (r < 0) continue;
+        int r;
+        if (SubIsZeroed(&p))   // GLIDEPATH: only never-used pages are still zero
+        {
+            if (b->pages - b->bump < n) continue;
+            r = (int)b->bump;
+            b->bump += n;
+        }
+        else
+        {
+            if (b->freePages < n) continue;
+            r = SubFindRun(b, n);
+            if (r < 0) continue;
+        }
         SubMark(b, (UINT)r, n, true);
         b->freePages -= n;
         ++b->residents;
@@ -1448,7 +1567,9 @@ static void SubFree(const SubSlot& s, UINT prio = 0)
     // its priority may come down now: the grower thread sets it (no D3D12 call from inside a resource's release)
     bool lower = b->heap && b->applied && SubPrioWanted(b) != b->applied && g_sub.growEvent;
     bool done = b->retired && b->freePages == b->pages;   // a retired block's last resource is gone
-    if (!b->retired) InterlockedAdd64(&b->pool->freePages, s.pages);
+    bool zeroed = SubIsZeroed(b->pool);   // GLIDEPATH: used pages aren't zero any more - never handed out again
+    if (!b->retired && !zeroed) InterlockedAdd64(&b->pool->freePages, s.pages);
+    if (zeroed && !b->retired && !b->residents && g_sub.growEvent) lower = true;   // the grower recycles it
     ReleaseSRWLockExclusive(&g_sub.lock);
     if (lower) SetEvent(g_sub.growEvent);
     if (done) { delete[] b->bits; delete b; }
@@ -1575,17 +1696,23 @@ static void SubGiveBack(SubPool& p)
     DXGI_QUERY_VIDEO_MEMORY_INFO m = {};
     if (MemoryInfo(p.type == D3D12_HEAP_TYPE_DEFAULT, m) && m.Budget)
         tight = m.CurrentUsage > (UINT64)(m.Budget * SUB_GIVE_ABOVE);
-    if (!off && !tight) return;
+    // GLIDEPATH, ZEROED pool: an empty block with under a quarter of its pages
+    // still fresh is recycled any time - the grower makes a fresh one in its place
+    bool zeroed = SubIsZeroed(&p);
+    if (!off && !tight && !zeroed) return;
     ID3D12Heap* heaps[SUB_MAX_BLOCKS];
-    int n = 0;
+    int n = 0, recycled = 0;
     AcquireSRWLockExclusive(&g_sub.lock);
     for (LONG i = 0; i < p.count; )
     {
         SubBlock* b = p.blocks[i];
         if (b->freePages != b->pages) { ++i; continue; }
+        bool used = zeroed && b->pages - b->bump < b->pages / 4;
+        if (!off && !tight && !used) { ++i; continue; }
+        if (used && !off && !tight) ++recycled;
         heaps[n++] = b->heap;
         InterlockedAdd64(&p.totalPages, -(LONG64)b->pages);
-        InterlockedAdd64(&p.freePages, -(LONG64)b->pages);
+        InterlockedAdd64(&p.freePages, -(LONG64)SubBlockAvail(b));
         delete[] b->bits; delete b;
         for (LONG k = i; k + 1 < p.count; ++k) p.blocks[k] = p.blocks[k + 1];
         p.blocks[p.count - 1] = NULL;
@@ -1595,6 +1722,13 @@ static void SubGiveBack(SubPool& p)
     ReleaseSRWLockExclusive(&g_sub.lock);
     if (!n) return;
     for (int i = 0; i < n; ++i) heaps[i]->Release();
+    if (recycled == n)
+    {
+        static volatile LONG total[POOL_COUNT];
+        LONG t = InterlockedAdd(&total[&p - g_sub.pools], n);
+        Log2("SUB: %s recycled %d used-up block%s (%ld so far)", p.name, n, n == 1 ? "" : "s", t);
+        return;
+    }
     InterlockedAdd(&g_sub.givenBack, n);
     char vram[160];
     VramText(vram, sizeof(vram));
@@ -1684,39 +1818,64 @@ struct SubTracker final : IUnknown
 // compressed, and in reused memory its compression data can be an earlier
 // resource's leftovers. GPU-written buffers have no compression data, so they
 // are taken. UPLOAD and READBACK take plain buffers.
+// GLIDEPATH: why requests stay with the game - counted per reason and logged with
+// the SUB line every 30 s, so a game's remaining slow allocations can be told apart
+// (RE4: 23-107 per hitch with the pool far from full, 2026-11-30).
+enum SkipWhy { SK_CLEAR, SK_NODE, SK_HEAPFLAGS, SK_MSAA, SK_RTDS, SK_UAVTEX, SK_HOSTKIND, SK_HEAPTYPE, SK_TOOBIG, SK_INFO, SK_COUNT };
+static const char* const SKIP_NAMES[SK_COUNT] = { "render target/depth (clear value)", "multi-GPU node", "heap flags (zeroed etc.)",
+    "MSAA", "render target/depth/simultaneous flags", "GPU-written texture", "CPU-visible non-buffer", "custom heap", "too large", "no size info" };
+static volatile LONG g_skip[SK_COUNT];
+#define SKIP(why) do { InterlockedIncrement(&g_skip[why]); return NULL; } while (0)
+
 static SubPool* SubEligible(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
                             const D3D12_RESOURCE_DESC* rd, const D3D12_CLEAR_VALUE* cv, void** pp,
                             UINT64& bytes)
 {
-    if (!g_sub.on || !g_sub.tierOk || !pp || !hp || !rd || cv) return NULL;
-    if (hp->CreationNodeMask > 1 || hp->VisibleNodeMask > 1) return NULL;
-    if (hf != D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) return NULL;
-    if (rd->SampleDesc.Count != 1 || rd->Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN) return NULL;
+    if (!g_sub.on || !g_sub.tierOk || !pp || !hp || !rd) return NULL;
+    if (cv) SKIP(SK_CLEAR);
+    if (hp->CreationNodeMask > 1 || hp->VisibleNodeMask > 1) SKIP(SK_NODE);
+    // GLIDEPATH: a zero-filled request (no CREATE_NOT_ZEROED) goes to the ZEROED pool - fresh pages only
+    bool wantZero = hf == D3D12_HEAP_FLAG_NONE && (hp->Type == D3D12_HEAP_TYPE_DEFAULT || hp->Type == D3D12_HEAP_TYPE_UPLOAD) &&
+                    g_cfg.subZeroed;
+    if (hf != D3D12_HEAP_FLAG_CREATE_NOT_ZEROED && !wantZero)
+    {
+        // GLIDEPATH: name each new flag combination once, so the next fix can be aimed
+        static volatile LONG seen[8]; static volatile LONG nSeen;
+        bool known = false;
+        for (LONG i = 0; i < nSeen && i < 8; ++i) if (seen[i] == (LONG)hf) known = true;
+        if (!known && nSeen < 8)
+        {
+            LONG i = InterlockedIncrement(&nSeen) - 1;
+            if (i < 8) { seen[i] = (LONG)hf; Log2("SUB: heap flags 0x%X (heap type %d) left with the game - first seen", (unsigned)hf, (int)hp->Type); }
+        }
+        SKIP(SK_HEAPFLAGS);
+    }
+    if (rd->SampleDesc.Count != 1 || rd->Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN) SKIP(SK_MSAA);
     if (d != g_sub.dev && !SubAdopt(d)) return NULL;   // pools live on one device at a time
     SubPool* p = NULL;
     switch (hp->Type)
     {
     case D3D12_HEAP_TYPE_DEFAULT:
-        if (rd->Flags & ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) return NULL;
+        if (rd->Flags & ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) SKIP(SK_RTDS);
         if ((rd->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && rd->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
-            !g_cfg.subGpuTextures)
-            return NULL;
+            !g_cfg.subGpuTextures && !(wantZero && g_cfg.subZeroedUavTex))   // GLIDEPATH: fresh zero pages hold no leftovers
+            SKIP(SK_UAVTEX);
         if (g_pt.v && !(g_pt.v->kinds & (rd->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 1 : 2))) return NULL;
         if (g_pt.v && g_pt.v->noUav && (rd->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return NULL;
-        p = &g_sub.pools[POOL_DEFAULT];
+        p = &g_sub.pools[wantZero ? POOL_ZEROED : POOL_DEFAULT];
         break;
     case D3D12_HEAP_TYPE_UPLOAD:
     case D3D12_HEAP_TYPE_READBACK:
-        if (rd->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || rd->Flags) return NULL;
-        p = &g_sub.pools[hp->Type == D3D12_HEAP_TYPE_UPLOAD ? POOL_UPLOAD : POOL_READBACK];
+        if (rd->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || rd->Flags) SKIP(SK_HOSTKIND);
+        p = &g_sub.pools[hp->Type == D3D12_HEAP_TYPE_UPLOAD ? (wantZero ? POOL_ZUPLOAD : POOL_UPLOAD) : POOL_READBACK];
         break;
     default:
-        return NULL;   // CUSTOM, GPU_UPLOAD: left as the game made them
+        SKIP(SK_HEAPTYPE);   // CUSTOM, GPU_UPLOAD: left as the game made them
     }
     if (p->maxBlocks <= 0) return NULL;
     D3D12_RESOURCE_ALLOCATION_INFO ai = d->GetResourceAllocationInfo(0, 1, rd);
-    if (ai.SizeInBytes == UINT64_MAX || ai.SizeInBytes == 0) return NULL;
-    if (ai.SizeInBytes > p->maxResource || ai.Alignment > SUB_PAGE) return NULL;
+    if (ai.SizeInBytes == UINT64_MAX || ai.SizeInBytes == 0) SKIP(SK_INFO);
+    if (ai.SizeInBytes > p->maxResource || ai.Alignment > SUB_PAGE) SKIP(SK_TOOBIG);
     bytes = ai.SizeInBytes;
     return p;
 }
@@ -1763,6 +1922,10 @@ static bool SubTry(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_
     heap->Release();   // a placed resource holds its heap itself
     if (FAILED(hr) || !*pp)
     {
+        static volatile LONG told;   // GLIDEPATH: say once why placing failed
+        if (!InterlockedExchange(&told, 1))
+            Log("SUB: %s placed resource failed (0x%08X, dimension %d, flags 0x%X) - it and others like it are made the normal way",
+                pool->name, (unsigned)hr, (int)rd->Dimension, (unsigned)rd->Flags);
         SubFree(slot);
         InterlockedIncrement(&g_sub.fellBack);
         return false;
@@ -1862,7 +2025,8 @@ static void SubPrewarm(ID3D12Device* dev)
     Log("setup: suballocation %s | prewarmed in %.1f ms: %s | resources up to %d KB (host pools %d KB) | caps %d MB / %d MB",
         g_sub.on ? "ON" : "off (ToggleKey switches it)", ms, sum,
         (int)(g_sub.pools[POOL_DEFAULT].maxResource / 1024), (int)(g_sub.pools[POOL_UPLOAD].maxResource / 1024),
-        g_cfg.maxPoolMB, g_cfg.maxHostPoolMB);
+        (int)(g_sub.pools[POOL_DEFAULT].maxBlocks * (g_sub.pools[POOL_DEFAULT].blockBytes >> 20)), g_cfg.maxHostPoolMB);
+    if (!g_cfg.maxPoolMB) Log("setup: GPU pool cap automatic (MaxPoolMB = 0): %s", g_autoPoolNote);
     if (g_pt.v) { dev->AddRef(); if ((t = CreateThread(NULL, 0, PoolTestTimer, dev, 0, NULL))) CloseHandle(t); else dev->Release(); }
 }
 
@@ -2209,6 +2373,18 @@ static bool PatchSlot(void** vt, int idx, void* detour, void** orig)
     VirtualProtect(&vt[idx], sizeof(void*), old, &old);
     return true;
 }
+bool GpPatchSlot(void** vt, int idx, void* detour, void** orig) { return PatchSlot(vt, idx, detour, orig); }   // GLIDEPATH: for pso.cpp
+bool GpHookCode(void* target, void* detour, void** orig)   // GLIDEPATH: for input.cpp
+{
+    MH_STATUS st;
+    {
+        HookLock lock;
+        st = MH_CreateHook(target, detour, orig);
+        if (st == MH_OK) st = MH_EnableHook(target);
+    }
+    if (st != MH_OK) Log("hook at %p failed: %s", target, MH_StatusToString(st));
+    return st == MH_OK;
+}
 
 static void ModuleOf(const void* addr, char* out, size_t outSize, UINT_PTR* base)
 {
@@ -2255,6 +2431,32 @@ struct Stats
 static Stats g_stats;   // touched by the presenting thread only
 
 static void NoteFrame(LONGLONG end, double ms);   // crash info, below
+static volatile LONG g_kmtFrames;   // GLIDEPATH 0.4: 1 = frames are counted at the kernel present calls
+static void OnFrame();
+// GLIDEPATH 0.4: the kernel present calls (win32u) - every DXGI present ends in one of
+// these, below anything that hooks Present itself. Used for frame timing when the
+// Present hook is overwritten or bypassed (Khazan, 2026-11-30).
+typedef LONG (APIENTRY* PFN_KmtOne)(void*);
+static const char* const KMT_PRESENT_FNS[] = { "NtGdiDdDDIPresent", "NtGdiDdDDIPresentMultiPlaneOverlay",
+    "NtGdiDdDDIPresentMultiPlaneOverlay2", "NtGdiDdDDIPresentMultiPlaneOverlay3",
+    "NtDxgkSubmitPresentToHwQueue", "NtDxgkSubmitPresentBltToHwQueue" };   // hardware flip queue (Windows 11)
+static const int KMT_N = 6;
+static PFN_KmtOne o_kmtP[KMT_N];
+static volatile LONG g_kmtCalls[KMT_N];
+static volatile LONG g_kmtKind = -1;   // the call frames are timed at: the first one seen once counting starts
+template <int I> static LONG APIENTRY h_KmtP(void* a)
+{
+    InterlockedIncrement(&g_kmtCalls[I]);
+    if (g_kmtFrames)
+    {
+        LONG k = g_kmtKind;
+        if (k < 0) { InterlockedCompareExchange(&g_kmtKind, I, -1); k = g_kmtKind; }
+        if (k == I) OnFrame();
+    }
+    return o_kmtP[I](a);
+}
+static void* const KMT_DETOURS[KMT_N] = { (void*)h_KmtP<0>, (void*)h_KmtP<1>, (void*)h_KmtP<2>, (void*)h_KmtP<3>, (void*)h_KmtP<4>, (void*)h_KmtP<5> };
+
 static void OnFrame()
 {
     LONGLONG now = Now();
@@ -2273,6 +2475,7 @@ static void OnFrame()
 
     LONG cnt[C_COUNT], creates = 0;
     for (int c = 0; c < C_COUNT; ++c) { cnt[c] = InterlockedExchange(&g_frame.count[c], 0); creates += cnt[c]; }
+    InputOnFrame(Ms(ft), creates);
     LONGLONG ct = InterlockedExchange64(&g_frame.createTicks, 0);
     LONGLONG wt = InterlockedExchange64(&g_frame.waitTicks, 0);
     LONGLONG ot = InterlockedExchange64(&g_frame.otherWaitTicks, 0);
@@ -2352,6 +2555,12 @@ static void OnFrame()
                 " | growth held at the memory budget %ld times, %ld empty blocks given back",
                 g_sub.on ? "on" : "off", sum, g_sub.live, g_sub.made, g_sub.fellBack, g_sub.capped, g_sub.heapFails,
                 g_sub.budgetHeld, g_sub.givenBack);
+            {   // GLIDEPATH: why requests stayed with the game (since start)
+                char why[512]; int w = 0; why[0] = 0;
+                for (int k = 0; k < SK_COUNT; ++k)
+                    if (g_skip[k]) w += _snprintf_s(why + w, sizeof(why) - w, _TRUNCATE, "%s%s %ld", w ? " | " : "", SKIP_NAMES[k], g_skip[k]);
+                Log2("SUB left with the game (since start): %s", why[0] ? why : "none");
+            }
             LONG asked = 0;
             for (int i = 0; i < 5; ++i) asked += g_sub.prioAsked[i];
             if (asked || g_sub.prioOthers || g_sub.prioChanged || g_prioCalls)
@@ -2459,7 +2668,7 @@ static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain* sc, UINT sync, UINT f
 {
     InterlockedIncrement(&g_presentCalls);
     g_lastPresentCaller = _ReturnAddress();
-    if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { OnFrame(); NoteDisplay(sc); }
+    if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { if (!g_kmtFrames) OnFrame(); NoteDisplay(sc); }
     HRESULT hr = o_Present(sc, sync, flags);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) CrashSeen(hr);
     if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) LimitFrame();
@@ -2470,7 +2679,7 @@ static HRESULT STDMETHODCALLTYPE h_Present1(IDXGISwapChain1* sc, UINT sync, UINT
 {
     InterlockedIncrement(&g_presentCalls);
     g_lastPresentCaller = _ReturnAddress();
-    if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { OnFrame(); NoteDisplay(sc); }
+    if (!t_inPresent++ && !(flags & DXGI_PRESENT_TEST)) { if (!g_kmtFrames) OnFrame(); NoteDisplay(sc); }
     HRESULT hr = o_Present1(sc, sync, flags, pp);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) CrashSeen(hr);
     if (t_inPresent == 1 && !(flags & DXGI_PRESENT_TEST)) LimitFrame();
@@ -2620,10 +2829,48 @@ static LONG NTAPI h_LdrLoadDll(PWSTR path, PULONG flags, UnicodeString* name, PV
     return o_LdrLoadDll(path, flags, name, handle);
 }
 
+// GLIDEPATH 0.4: Present's code and its first bytes once hooked - something in a game
+// can write the original bytes back (Khazan: frames stopped reaching the hook after
+// the first one, 2026-11-30); the watchdog notices and hooks it again
+static void* g_presentCode[2];
+static BYTE  g_presentBytes[2][16];
+static volatile LONG g_presentRehooks;
+static void PresentHookCheck()
+{
+    for (int i = 0; i < 2; ++i)
+    {
+        BYTE* p = (BYTE*)g_presentCode[i];
+        if (!p || memcmp(p, g_presentBytes[i], 5) == 0) continue;
+        char was[64] = ""; int w = 0;
+        for (int k = 0; k < 8; ++k) w += _snprintf_s(was + w, sizeof(was) - w, _TRUNCATE, "%02X ", p[k]);
+        // not hooked again: something else hooks Present here (an overlay, the game's own
+        // protection) and re-hooking would fight it. Frames are counted at the kernel
+        // present calls instead (win32u, below DXGI) from now on.
+        if (InterlockedIncrement(&g_presentRehooks) == 1)
+        {
+            Log("FRAMES: %s's hook was overwritten by something else in the game (first bytes now %s) - "
+                "frames are timed at the kernel present call from here", i ? "Present1" : "Present", was);
+            InterlockedExchange(&g_kmtFrames, 1);
+        }
+        memcpy(g_presentBytes[i], p, sizeof(g_presentBytes[i]));
+    }
+}
+
 static DWORD WINAPI PresentHookThread(LPVOID param)
 {
     ID3D12Device* dev = (ID3D12Device*)param;
     const char* fail = NULL;
+    // GLIDEPATH: with LoadD3D12Early = 0 (a mod that is d3d12.dll, wrapping the device and
+    // hooking swap chain creation - RE4RS / Streamline in RE4), the probe swap chain waits
+    // until the game is rendering: made while the game was still setting its device up, it
+    // froze RE4 (2026-11-30). 200 submitted command lists, or 30 s at most.
+    if (!GetPrivateProfileIntA(INI_ADV, "LoadD3D12Early", 1, g_files.iniPath))
+    {
+        int waited = 0;
+        while (g_submitsAll < 200 && waited < 30000) { Sleep(100); waited += 100; }
+        Log("setup: frame timing set up after the game started rendering (%ld command lists submitted, %.1f s)",
+            g_submitsAll, waited / 1000.0);
+    }
     WNDCLASSA wc = {};
     wc.lpfnWndProc = DefWindowProcA;
     wc.hInstance = g_files.module;
@@ -2663,6 +2910,12 @@ static DWORD WINAPI PresentHookThread(LPVOID param)
             void* target = vt[f.idx];
             MH_STATUS s = MH_CreateHook(target, f.det, f.orig);
             if (s == MH_OK) s = MH_EnableHook(target);
+            if (s == MH_OK)
+            {
+                int k = f.det == (void*)h_Present ? 0 : 1;
+                g_presentCode[k] = target;
+                memcpy(g_presentBytes[k], target, sizeof(g_presentBytes[k]));
+            }
             char mod[MAX_PATH]; UINT_PTR base;
             ModuleOf(target, mod, sizeof(mod), &base);
             Log("setup: %s %s (code at %s+0x%llX%s)", f.name, s == MH_OK ? "hooked" : MH_StatusToString(s),
@@ -3422,6 +3675,17 @@ static DWORD WINAPI QueueStatsThread(LPVOID)
     for (;;)
     {
         Sleep(500);
+        PresentHookCheck();   // GLIDEPATH 0.4: Present's hook overwritten -> kernel frame timing
+        {
+            static bool told = false;
+            LONG k = g_kmtKind;
+            if (!told && g_kmtFrames && k >= 0)
+            {
+                told = true;
+                Log("FRAMES: timing frames at %s (calls so far: Present %ld, MPO %ld, MPO2 %ld, MPO3 %ld, HwQueue %ld, BltHwQueue %ld)",
+                    KMT_PRESENT_FNS[k], g_kmtCalls[0], g_kmtCalls[1], g_kmtCalls[2], g_kmtCalls[3], g_kmtCalls[4], g_kmtCalls[5]);
+            }
+        }
         {   // the Present watchdog: the game keeps submitting work but no frame reaches the hooks
             LONG pc = g_presentCalls, sc = g_submitsAll;
             if (pc != seenPresents)
@@ -3440,6 +3704,7 @@ static DWORD WINAPI QueueStatsThread(LPVOID)
                     "seen in all) - no frame lines from here; the last Present came from %s+0x%llX", pc, m,
                     (unsigned long long)(last ? (UINT_PTR)last - base : 0));
                 warned = true;
+                if (!InterlockedExchange(&g_kmtFrames, 1)) Log("FRAMES: frames are timed at the kernel present call from here");
             }
             seenPresents = pc; seenSubmits = sc;
         }
@@ -4410,7 +4675,7 @@ static HRESULT WINAPI h_D3D12CreateDeviceSys(IUnknown* adapter, D3D_FEATURE_LEVE
 static DWORD WINAPI FallbackThread(LPVOID)
 {
     for (int i = 0; i < 600 && !g_devicePatched; ++i) Sleep(100);
-    if (g_devicePatched || !o_D3D12CreateDevice || !GetModuleHandleA("D3D12Core.dll")) return 0;
+    if (g_devicePatched || !(o_D3D12CreateDevice || o_D3D12CreateDeviceSys) || !GetModuleHandleA("D3D12Core.dll")) return 0;
     ID3D12Device* dev = NULL;
     if (SUCCEEDED((o_D3D12CreateDeviceSys ? o_D3D12CreateDeviceSys : o_D3D12CreateDevice)(NULL, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))) && dev)
     {
@@ -5057,6 +5322,93 @@ static bool LogD3D12File()
     return n && !windows;
 }
 
+// ----------------------------------------------------------------------------
+// GLIDEPATH: [Advanced] LoadD3D12Early = 0 - hook Windows' own d3d12.dll when
+// someone else loads it. The DLL load notification runs under the loader lock,
+// so the export is found by reading the image directly (no GetProcAddress, no
+// LoadLibrary) and the log line waits for a normal thread.
+// ----------------------------------------------------------------------------
+struct GpUnicode { USHORT Length, MaximumLength; PWSTR Buffer; };
+struct GpDllNotifyData { ULONG Flags; const GpUnicode* FullDllName; const GpUnicode* BaseDllName; PVOID DllBase; ULONG SizeOfImage; };
+typedef VOID (CALLBACK* PFN_GpDllNotify)(ULONG reason, const GpDllNotifyData* data, PVOID ctx);
+typedef LONG (NTAPI* PFN_LdrRegisterDllNotification)(ULONG, PFN_GpDllNotify, PVOID, PVOID*);
+static volatile LONG g_d3d12Hooked = 0;
+static volatile LONG g_d3d12HookStatus = -1;   // the MH_STATUS, or -2: export not found
+static HANDLE g_d3d12HookedEvent;
+static wchar_t g_sysD3D12[MAX_PATH];
+
+static void* ExportOf(BYTE* base, const char* name)
+{
+    __try
+    {
+        IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+        IMAGE_DATA_DIRECTORY dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        if (!dd.VirtualAddress) return NULL;
+        IMAGE_EXPORT_DIRECTORY* ed = (IMAGE_EXPORT_DIRECTORY*)(base + dd.VirtualAddress);
+        DWORD* names = (DWORD*)(base + ed->AddressOfNames);
+        WORD* ords = (WORD*)(base + ed->AddressOfNameOrdinals);
+        DWORD* funcs = (DWORD*)(base + ed->AddressOfFunctions);
+        for (DWORD i = 0; i < ed->NumberOfNames; ++i)
+            if (strcmp((const char*)(base + names[i]), name) == 0)
+            {
+                DWORD rva = funcs[ords[i]];
+                if (rva >= dd.VirtualAddress && rva < dd.VirtualAddress + dd.Size) return NULL;   // a forwarder
+                return base + rva;
+            }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return NULL;
+}
+
+static void HookSysD3D12(BYTE* base)
+{
+    if (InterlockedExchange(&g_d3d12Hooked, 1)) return;
+    void* target = ExportOf(base, "D3D12CreateDevice");
+    LONG st = -2;
+    if (target)
+    {
+        st = MH_CreateHook(target, (void*)h_D3D12CreateDeviceSys, (void**)&o_D3D12CreateDeviceSys);
+        if (st == MH_OK) st = MH_EnableHook(target);
+    }
+    InterlockedExchange(&g_d3d12HookStatus, st);
+    if (g_d3d12HookedEvent) SetEvent(g_d3d12HookedEvent);
+}
+
+static VOID CALLBACK OnDllNotify(ULONG reason, const GpDllNotifyData* d, PVOID)
+{
+    if (reason != 1 || !d || !d->FullDllName || !d->FullDllName->Buffer) return;   // 1: loaded
+    size_t n = d->FullDllName->Length / sizeof(wchar_t);
+    if (n == wcslen(g_sysD3D12) && _wcsnicmp(d->FullDllName->Buffer, g_sysD3D12, n) == 0)
+        HookSysD3D12((BYTE*)d->DllBase);
+}
+
+static DWORD WINAPI D3D12HookLogThread(LPVOID)
+{
+    WaitForSingleObject(g_d3d12HookedEvent, INFINITE);
+    LONG st = g_d3d12HookStatus;
+    Log("D3D12CreateDevice (Windows' own) %s - hooked as it loaded (LoadD3D12Early = 0)",
+        st == -2 ? "NOT FOUND" : MH_StatusToString((MH_STATUS)st));
+    return 0;
+}
+
+static void WaitForD3D12()
+{
+    UINT n = GetSystemDirectoryW(g_sysD3D12, MAX_PATH);
+    if (!n || n > MAX_PATH - 12) { Log("D3D12: no system folder - not hooked"); return; }
+    wcscat_s(g_sysD3D12, L"\\d3d12.dll");
+    g_d3d12HookedEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE t = CreateThread(NULL, 0, D3D12HookLogThread, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+    HMODULE already = GetModuleHandleW(g_sysD3D12);
+    if (already) { HookSysD3D12((BYTE*)already); return; }
+    PFN_LdrRegisterDllNotification reg = (PFN_LdrRegisterDllNotification)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrRegisterDllNotification");
+    PVOID cookie = NULL;
+    LONG s = reg ? reg(0, OnDllNotify, NULL, &cookie) : -1;
+    Log("D3D12: LoadD3D12Early = 0 - not loading d3d12.dll; Windows' own is hooked when the game or a mod loads it%s",
+        s == 0 ? "" : " (notification NOT registered - no D3D12 hooks this session)");
+    // the notification stays registered: unregistering it from inside the callback isn't allowed
+}
+
 static DWORD WINAPI InitThread(LPVOID)
 {
     LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_qpcFreq = f.QuadPart;
@@ -5084,7 +5436,9 @@ static DWORD WINAPI InitThread(LPVOID)
         g_cfg.maxPoolMB, g_cfg.maxResourceKB, g_cfg.hostBlockMB, g_cfg.maxHostPoolMB);
     Log("config: MaxFps = %d | Reflex = %d | DataReadMBs = %d | RaiseDirectQueue = %d", g_cfg.maxFps, g_cfg.reflex,
         g_cfg.dataReadMBs, g_cfg.raiseDirectQueue);
-    Log("config: RaiseCopyQueue = %d | SuballocateGpuWrittenTextures = %d", g_cfg.raiseCopyQueue, g_cfg.subGpuTextures);
+    Log("config: RaiseCopyQueue = %d | SuballocateGpuWrittenTextures = %d | SuballocateZeroed = %d", g_cfg.raiseCopyQueue,
+        g_cfg.subGpuTextures, g_cfg.subZeroed);
+    Log("config: ZeroedGpuWrittenTextures = %d", g_cfg.subZeroedUavTex);
     Log("config: Probe = %d | CrashInfo = %d | [Engine] %d setting%s", g_cfg.probe, g_cfg.crashInfo, g_cfg.nEngine, g_cfg.nEngine == 1 ? "" : "s");
     if (g_cfg.fakeVramMB || g_cfg.debugLayer)
         Log("config: TESTING - FakeVramMB = %d | DebugLayer = %d", g_cfg.fakeVramMB, g_cfg.debugLayer);
@@ -5128,6 +5482,8 @@ static DWORD WINAPI InitThread(LPVOID)
         PsoInit(g_files.iniPath, dir);
         SamplerSetLog(Log);
         SamplerInit(g_files.iniPath, dir);
+        UeConSetLog(Log);           // GLIDEPATH (experimental): console variables set after startup
+        UeConInit(g_files.iniPath);
     }
     if (g_pt.v)
         Log("POOL TEST: test %d of %d - %s (try %d) | results to %s", g_pt.n, g_pt.count, g_pt.v->name, g_pt.tries, g_pt.out);
@@ -5159,17 +5515,48 @@ static DWORD WINAPI InitThread(LPVOID)
     {
         HookExport("gdi32.dll", "D3DKMTWaitForSynchronizationObjectFromCpu", (void*)h_KmtWait,
                    (void**)&o_KmtWait, "residency wait (D3DKMTWaitForSynchronizationObjectFromCpu)");
+        {   // GLIDEPATH 0.4: [Input] Mode = record / replay (needs MinHook, so here)
+            char dir[MAX_PATH];
+            strncpy_s(dir, sizeof(dir), g_files.iniPath, _TRUNCATE);
+            char* slash = strrchr(dir, '\\');
+            if (slash) slash[1] = 0;
+            InputSetLog(Log);
+            InputInit(g_files.iniPath, dir);
+        }
+        // GLIDEPATH 0.4: kernel present calls, the frame timing fallback (quiet unless needed)
+        {
+            HMODULE w = LoadLibraryA("win32u.dll");
+            char got[256] = "";
+            for (int i = 0; i < KMT_N; ++i)
+            {
+                void* t = w ? (void*)GetProcAddress(w, KMT_PRESENT_FNS[i]) : NULL;
+                if (!t) continue;
+                HookLock lock;
+                if (MH_CreateHook(t, KMT_DETOURS[i], (void**)&o_kmtP[i]) == MH_OK && MH_EnableHook(t) == MH_OK)
+                    _snprintf_s(got + strlen(got), sizeof(got) - strlen(got), _TRUNCATE, "%s%s", got[0] ? ", " : "", KMT_PRESENT_FNS[i]);
+            }
+            Log("frame timing fallback: kernel present calls hooked (%s)", got[0] ? got : "none");
+        }
         if (GetModuleHandleA("D3D12Core.dll"))
             Log("note: D3D12Core.dll already loaded at init - the device may predate the hook (fallback armed)");
-        HookExport("d3d12.dll", "D3D12CreateDevice", (void*)h_D3D12CreateDevice,
-                   (void**)&o_D3D12CreateDevice, "D3D12CreateDevice");
-        if (LogD3D12File())
+        // GLIDEPATH: [Advanced] LoadD3D12Early = 0 - don't load d3d12.dll ourselves. A mod
+        // that IS d3d12.dll (RE4RS in RE4) has to be the first to load DirectX 12, to
+        // switch the game to its own runtime; loading it from here froze RE4 at its
+        // first device (2026-11-30). Instead Windows' own d3d12.dll is hooked the
+        // moment anyone loads it (DLL load notification).
+        if (GetPrivateProfileIntA(INI_ADV, "LoadD3D12Early", 1, g_files.iniPath))
         {
-            char sys[MAX_PATH] = "";
-            if (GetSystemDirectoryA(sys, MAX_PATH) && strcat_s(sys, sizeof(sys), "\\d3d12.dll") == 0)
-                HookExport(sys, "D3D12CreateDevice", (void*)h_D3D12CreateDeviceSys,
-                           (void**)&o_D3D12CreateDeviceSys, "D3D12CreateDevice (Windows' own)");
+            HookExport("d3d12.dll", "D3D12CreateDevice", (void*)h_D3D12CreateDevice,
+                       (void**)&o_D3D12CreateDevice, "D3D12CreateDevice");
+            if (LogD3D12File())
+            {
+                char sys[MAX_PATH] = "";
+                if (GetSystemDirectoryA(sys, MAX_PATH) && strcat_s(sys, sizeof(sys), "\\d3d12.dll") == 0)
+                    HookExport(sys, "D3D12CreateDevice", (void*)h_D3D12CreateDeviceSys,
+                               (void**)&o_D3D12CreateDeviceSys, "D3D12CreateDevice (Windows' own)");
+            }
         }
+        else WaitForD3D12();
         // GLIDEPATH: no NtReadFile hook - the read throttle targets Frostbite's archives
         if (!g_cfg.reflex)
         {

@@ -21,7 +21,7 @@ if errorlevel 1 if not "%BUILD_ID%"=="no git" set "BUILD_ID=%BUILD_ID% + local c
 > dist\build_id.h echo #define BUILD_ID "%BUILD_ID%"
 rem proxy_exports.h / glidepath.def come from tools\gen_proxy.py (committed)
 cl /nologo /LD /O2 /MT /EHsc /W3 /std:c++17 /Idist /Fodist\obj\ /Fedist\winmm.dll ^
-   glidepath.cpp ue5.cpp pso.cpp sampler.cpp proxy.cpp vtindex.c ^
+   glidepath.cpp ue5.cpp pso.cpp sampler.cpp uecon.cpp input.cpp proxy.cpp vtindex.c ^
    third_party\minhook\src\hook.c third_party\minhook\src\buffer.c ^
    third_party\minhook\src\trampoline.c third_party\minhook\src\hde\hde64.c ^
    /link /DEF:glidepath.def || exit /b 1

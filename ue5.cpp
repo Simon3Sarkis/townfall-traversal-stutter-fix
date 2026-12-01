@@ -101,15 +101,28 @@ void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN)
     if (!nSet)
     { _snprintf_s(summary, summaryN, _TRUNCATE, "UE: [UE.SystemSettings] is empty - Engine.ini not written"); return; }
 
+    // GLIDEPATH: a ConfigFolder starting with "." is relative to the exe's folder, for
+    // games that keep Saved beside the game (Lies of P: ConfigFolder = ..\..)
     char local[MAX_PATH] = "";
-    if (!GetEnvironmentVariableA("LOCALAPPDATA", local, MAX_PATH))
+    if (folder[0] == '.')
+    {
+        DWORD n = GetModuleFileNameA(NULL, local, MAX_PATH);
+        char* slash = n && n < MAX_PATH ? strrchr(local, '\\') : NULL;
+        if (!slash) { _snprintf_s(summary, summaryN, _TRUNCATE, "UE: can't find the game's folder - Engine.ini not written"); return; }
+        *slash = 0;
+    }
+    else if (!GetEnvironmentVariableA("LOCALAPPDATA", local, MAX_PATH))
     { _snprintf_s(summary, summaryN, _TRUNCATE, "UE: LOCALAPPDATA not set - Engine.ini not written"); return; }
 
     // UE5 uses Saved\Config\Windows, UE4 Saved\Config\WindowsNoEditor
-    char dir[MAX_PATH];
-    _snprintf_s(dir, sizeof(dir), _TRUNCATE, "%s\\%s\\Saved\\Config\\WindowsNoEditor", local, folder);
+    char dir[MAX_PATH], raw[MAX_PATH];
+    _snprintf_s(raw, sizeof(raw), _TRUNCATE, "%s\\%s\\Saved\\Config\\WindowsNoEditor", local, folder);
+    if (!GetFullPathNameA(raw, MAX_PATH, dir, NULL)) strcpy_s(dir, sizeof(dir), raw);   // folds the ..\ parts
     if (GetFileAttributesA(dir) == INVALID_FILE_ATTRIBUTES)
-        _snprintf_s(dir, sizeof(dir), _TRUNCATE, "%s\\%s\\Saved\\Config\\Windows", local, folder);
+    {
+        _snprintf_s(raw, sizeof(raw), _TRUNCATE, "%s\\%s\\Saved\\Config\\Windows", local, folder);
+        if (!GetFullPathNameA(raw, MAX_PATH, dir, NULL)) strcpy_s(dir, sizeof(dir), raw);
+    }
     if (!MakeDirs(dir))
     { _snprintf_s(summary, summaryN, _TRUNCATE, "UE: can't create %s (error %lu)", dir, GetLastError()); return; }
 

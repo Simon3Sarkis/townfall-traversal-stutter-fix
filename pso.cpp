@@ -44,6 +44,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
+#include <deque>
+#include <d3dcommon.h>
+#pragma comment(lib, "dxguid.lib")   // WKPDID_D3DDebugObjectName(W), for the stand-ins
 
 typedef HRESULT (STDMETHODCALLTYPE* PFN_CPS)(ID3D12Device*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
 typedef HRESULT (STDMETHODCALLTYPE* PFN_CRS)(ID3D12Device*, UINT, const void*, SIZE_T, REFIID, void**);
@@ -93,6 +96,23 @@ static volatile LONG s_asked, s_served, s_compiled, s_recorded, s_notRecordable;
 static volatile LONG s_preTotal, s_preDone, s_preMade, s_preHad, s_preFailed;
 static volatile LONG s_preRunning, s_preStarted, s_preStop, s_failRun;
 static LONGLONG s_t0Pre;   // when the preload started (QPC)
+// GLIDEPATH 0.4: stand-in pipelines ([Shaders] Async; see below)
+static int  s_async = 0, s_asyncThreads = 4, s_asyncMaxQueue = 256, s_asyncCompute = 0;
+static PFN_CPS s_aOrig;   // the game's CreatePipelineState (unhooked)
+static volatile LONG s_aMade, s_aShared, s_aReady, s_aFailed, s_aWaits, s_aNoRoom, s_aBusy, s_aQueued;
+static volatile LONG64 s_aDrawsSkipped, s_aLatTotalUs, s_aDispatchSkipped;
+static volatile LONG s_aComputeMade;
+// GLIDEPATH 0.4: the indirect guard ([Shaders] AsyncComputeGuard). A skipped compute pass may
+// be the one that writes a later indirect draw's arguments; reading what is left in that
+// buffer hung the GPU in Khazan (2026-11-30). While a compute stand-in compiles, and for
+// a moment after it is ready (its first real run), every ExecuteIndirect is held back.
+static int s_asyncGuard = 1;
+static volatile LONG s_aComputePending;
+static volatile LONG64 s_aGuardUntil;   // QPC
+static volatile LONG64 s_aIndirectHeld;
+static const int GUARD_AFTER_MS = 250;
+static volatile LONG s_aLatMaxUs;
+
 
 // The preload waits until the game has made this many pipelines itself: by
 // then its device is fully set up (command queues, NVIDIA's own settings).
@@ -529,6 +549,10 @@ static DWORD WINAPI WriterThread(LPVOID)
                             s_preDone, s_preTotal, s_preMade, s_preFailed, s_preStop ? " STOPPED" : s_preRunning ? "" : " done");
             PLOG("SHADERS: game asked %ld | served at once %ld | compiled by the driver %ld (new to the file %ld, not recordable %ld) | held %zu%s",
                  s_asked, s_served, s_compiled, s_recorded, s_notRecordable, held, pre);
+            if (s_async)
+                PLOG("SHADERS: stand-ins %ld (+%ld asked again while compiling) | ready %ld, failed %ld | ready after avg %.0f ms, longest %.0f ms | draws skipped %lld | compute %ld, dispatches skipped %lld, indirect held %lld | waited %ld | no room %ld | made normally (busy) %ld",
+                     s_aMade, s_aShared, s_aReady, s_aFailed, s_aReady + s_aFailed ? s_aLatTotalUs / 1000.0 / (s_aReady + s_aFailed) : 0.0,
+                     s_aLatMaxUs / 1000.0, s_aDrawsSkipped, s_aComputeMade, s_aDispatchSkipped, s_aIndirectHeld, s_aWaits, s_aNoRoom, s_aBusy);
         }
     }
 }
@@ -613,6 +637,490 @@ static DWORD WINAPI PreloadStart(LPVOID)
 }
 
 // ----------------------------------------------------------------------------
+// Stand-in pipelines ([Shaders] Async) - GLIDEPATH 0.4
+// ----------------------------------------------------------------------------
+//  A graphics pipeline the game asks for that isn't held yet is compiled on a
+//  background thread, and the game gets a stand-in object back at once
+//  instead of waiting 10-500 ms for the driver. The command list calls are
+//  hooked: setting a stand-in that is ready sets the real pipeline; setting
+//  one still compiling makes that command list skip its draws until another
+//  pipeline is set - the object shows up a few frames late the first time
+//  instead of the whole frame stalling (what UE5's PSO precaching and DXVK's
+//  async patch do). Compute pipelines are never stood in for: skipping a
+//  dispatch can break state that lasts (particles, history buffers).
+//  Every call that hands a pipeline to D3D12 (Reset, ClearState,
+//  CreateCommandList, GetCachedBlob) gets the real one - waiting for it if it
+//  must.
+extern "C" {
+extern const int VT_CreateCommandList, VT_L_Close, VT_L_Reset, VT_L_ClearState, VT_L_DrawInstanced,
+    VT_L_DrawIndexedInstanced, VT_L_SetPipelineState, VT_L_ExecuteIndirect, VT_L_DispatchMesh, VT_L_Dispatch;
+}
+bool GpPatchSlot(void** vt, int idx, void* detour, void** orig);   // glidepath.cpp
+
+
+struct AsyncPso;
+static void* s_proxyVt;   // every stand-in's vtable: how one is told apart from a real pipeline
+static SRWLOCK s_aqLock = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_aqCv = CONDITION_VARIABLE_INIT;
+static std::deque<AsyncPso*> s_aq;
+static std::unordered_map<std::string, AsyncPso*> s_aPending;   // under s_lock: stand-ins still compiling
+
+struct AsyncPso final : ID3D12PipelineState
+{
+    volatile LONG ref = 1;
+    volatile LONG state = 0;                     // 0 compiling, 1 ready, 2 failed
+    ID3D12PipelineState* volatile real = NULL;
+    HANDLE done = CreateEventA(NULL, TRUE, FALSE, NULL);
+    std::string key;
+    LONGLONG made = 0;
+    // the stream, copied with everything it points at (the game's may be gone)
+    std::vector<UINT64> stream; size_t size = 0;
+    std::deque<std::vector<BYTE>> blobs;
+    std::deque<std::vector<D3D12_INPUT_ELEMENT_DESC>> layouts;
+    std::deque<std::string> names;
+    std::deque<std::vector<D3D12_VIEW_INSTANCE_LOCATION>> views;
+    ID3D12RootSignature* rs = NULL;
+    bool compute = false;
+    // what the game stores on it (kept here: the real one may not exist yet)
+    SRWLOCK pdLock = SRWLOCK_INIT;
+    struct PD { GUID g; std::vector<BYTE> data; IUnknown* unk; };
+    std::vector<PD> pd;
+
+    ~AsyncPso()
+    {
+        if (real) real->Release();
+        if (rs) rs->Release();
+        for (auto& e : pd) if (e.unk) e.unk->Release();
+        if (done) CloseHandle(done);
+    }
+    void FreeInputs()
+    {
+        std::vector<UINT64>().swap(stream);
+        blobs.clear(); layouts.clear(); names.clear(); views.clear();
+        if (rs) { rs->Release(); rs = NULL; }
+    }
+    ID3D12PipelineState* Wait()
+    {
+        if (state == 0) { InterlockedIncrement(&s_aWaits); WaitForSingleObject(done, INFINITE); }
+        return real;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** pp) override
+    {
+        if (!pp) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
+            riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12PipelineState))
+        { *pp = static_cast<ID3D12PipelineState*>(this); AddRef(); return S_OK; }
+        *pp = NULL; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&ref); }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        LONG r = InterlockedDecrement(&ref);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* size, void* data) override
+    {
+        if (!size) return E_INVALIDARG;
+        AcquireSRWLockShared(&pdLock);
+        HRESULT hr = DXGI_ERROR_NOT_FOUND;
+        for (auto& e : pd)
+        {
+            if (e.g != g) continue;
+            UINT need = e.unk ? (UINT)sizeof(IUnknown*) : (UINT)e.data.size();
+            if (!data) { *size = need; hr = S_OK; break; }
+            if (*size < need) { *size = need; hr = DXGI_ERROR_MORE_DATA; break; }
+            if (e.unk) { *(IUnknown**)data = e.unk; e.unk->AddRef(); }
+            else memcpy(data, e.data.data(), need);
+            *size = need; hr = S_OK; break;
+        }
+        ReleaseSRWLockShared(&pdLock);
+        if (hr == DXGI_ERROR_NOT_FOUND) *size = 0;
+        return hr;
+    }
+    HRESULT Put(REFGUID g, UINT size, const void* data, IUnknown* unk)
+    {
+        if (unk) unk->AddRef();
+        IUnknown* old = NULL;
+        AcquireSRWLockExclusive(&pdLock);
+        size_t i = 0;
+        while (i < pd.size() && pd[i].g != g) ++i;
+        if (i < pd.size()) { old = pd[i].unk; pd.erase(pd.begin() + i); }
+        if (unk || (data && size)) pd.push_back({ g, unk ? std::vector<BYTE>() : std::vector<BYTE>((const BYTE*)data, (const BYTE*)data + size), unk });
+        ReleaseSRWLockExclusive(&pdLock);
+        if (old) old->Release();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT size, const void* data) override
+    {
+        HRESULT hr = Put(g, size, data, NULL);
+        if (g == WKPDID_D3DDebugObjectNameW || g == WKPDID_D3DDebugObjectName)
+            if (ID3D12PipelineState* r = real) r->SetPrivateData(g, size, data);
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* unk) override
+    {
+        return Put(g, 0, NULL, const_cast<IUnknown*>(unk));
+    }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR name) override
+    {
+        if (!name) return E_INVALIDARG;
+        Put(WKPDID_D3DDebugObjectNameW, (UINT)((wcslen(name) + 1) * sizeof(wchar_t)), name, NULL);
+        if (ID3D12PipelineState* r = real) r->SetName(name);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** pp) override
+    {
+        return s_dev ? s_dev->QueryInterface(riid, pp) : E_FAIL;
+    }
+    HRESULT STDMETHODCALLTYPE GetCachedBlob(ID3DBlob** blob) override
+    {
+        ID3D12PipelineState* r = Wait();
+        return r ? r->GetCachedBlob(blob) : E_FAIL;
+    }
+};
+
+static bool IsProxy(const void* p) { return p && s_proxyVt && *(void* const*)p == s_proxyVt; }
+// The real pipeline for anything the game hands to D3D12; NULL while a stand-in compiles (wait = false).
+static ID3D12PipelineState* RealOf(ID3D12PipelineState* p, bool wait)
+{
+    if (!IsProxy(p)) return p;
+    AsyncPso* a = static_cast<AsyncPso*>(p);
+    return wait ? a->Wait() : (a->state == 1 ? a->real : NULL);
+}
+
+// Copies a graphics stream with everything it points at; false = not stood in for (compute, unknown parts).
+static bool CopyStream(const D3D12_PIPELINE_STATE_STREAM_DESC* d, AsyncPso* a)
+{
+    const BYTE* p = (const BYTE*)d->pPipelineStateSubobjectStream;
+    const BYTE* end = p + d->SizeInBytes;
+    a->size = d->SizeInBytes;
+    a->stream.resize((a->size + 7) / 8 + 1);
+    BYTE* w = (BYTE*)a->stream.data();
+    memcpy(w, p, a->size);
+    for (size_t off = 0; off < a->size; )
+    {
+        UINT type = *(const UINT*)(p + off);
+        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) { if (!s_asyncCompute) return false; a->compute = true; }   // [Shaders] AsyncCompute
+        SubInfo si;
+        if (!Info(type, si) || off + si.off + si.innerSize > a->size) return false;
+        const BYTE* in = p + off + si.off;
+        BYTE* out = w + off + si.off;
+        off += si.size;
+        switch (si.kind)
+        {
+        case K_RAW: break;
+        case K_ROOTSIG:
+            if ((a->rs = *(ID3D12RootSignature* const*)in)) a->rs->AddRef();
+            break;
+        case K_SHADER:
+        {
+            D3D12_SHADER_BYTECODE sb = *(const D3D12_SHADER_BYTECODE*)in;
+            if (sb.pShaderBytecode && sb.BytecodeLength)
+            {
+                a->blobs.emplace_back((const BYTE*)sb.pShaderBytecode, (const BYTE*)sb.pShaderBytecode + sb.BytecodeLength);
+                sb.pShaderBytecode = a->blobs.back().data();
+            }
+            else sb = {};
+            memcpy(out, &sb, sizeof(sb));
+            break;
+        }
+        case K_INPUT:
+        {
+            D3D12_INPUT_LAYOUT_DESC il = *(const D3D12_INPUT_LAYOUT_DESC*)in;
+            if (il.pInputElementDescs && il.NumElements)
+            {
+                a->layouts.emplace_back(il.pInputElementDescs, il.pInputElementDescs + il.NumElements);
+                for (auto& e : a->layouts.back())
+                {
+                    a->names.emplace_back(e.SemanticName ? e.SemanticName : "");
+                    e.SemanticName = a->names.back().c_str();
+                }
+                il.pInputElementDescs = a->layouts.back().data();
+            }
+            else il = {};
+            memcpy(out, &il, sizeof(il));
+            break;
+        }
+        case K_SO:
+        {
+            const D3D12_STREAM_OUTPUT_DESC* so = (const D3D12_STREAM_OUTPUT_DESC*)in;
+            if (so->NumEntries || so->NumStrides) return false;
+            D3D12_STREAM_OUTPUT_DESC z = {}; z.RasterizedStream = so->RasterizedStream;
+            memcpy(out, &z, sizeof(z));
+            break;
+        }
+        case K_CACHED: { D3D12_CACHED_PIPELINE_STATE z = {}; memcpy(out, &z, sizeof(z)); break; }
+        case K_VIEWINST:
+        {
+            D3D12_VIEW_INSTANCING_DESC vi = *(const D3D12_VIEW_INSTANCING_DESC*)in;
+            if (vi.pViewInstanceLocations && vi.ViewInstanceCount)
+            {
+                a->views.emplace_back(vi.pViewInstanceLocations, vi.pViewInstanceLocations + vi.ViewInstanceCount);
+                vi.pViewInstanceLocations = a->views.back().data();
+            }
+            else vi.pViewInstanceLocations = NULL;
+            memcpy(out, &vi, sizeof(vi));
+            break;
+        }
+        }
+    }
+    return true;
+}
+
+static DWORD WINAPI AsyncWorker(LPVOID)
+{
+    SetThreadDescription(GetCurrentThread(), L"Glidepath pipeline compile");
+    // below the game's threads: compiles use idle CPU only. At normal priority, 30 of them
+    // starved Townfall's menu and level load on a cold first run (470-580 ms frames, a 4.2 s
+    // load-in frame; 2026-11-30)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;)
+    {
+        AcquireSRWLockExclusive(&s_aqLock);
+        while (s_aq.empty()) SleepConditionVariableSRW(&s_aqCv, &s_aqLock, INFINITE, 0);
+        AsyncPso* a = s_aq.front(); s_aq.pop_front();
+        ReleaseSRWLockExclusive(&s_aqLock);
+        struct Dec { ~Dec() { InterlockedDecrement(&s_aQueued); } } dec;   // queued = waiting or compiling
+
+        D3D12_PIPELINE_STATE_STREAM_DESC sd = { a->size, a->stream.data() };
+        ID3D12PipelineState* real = NULL;
+        HRESULT hr = s_aOrig(s_dev, &sd, IID_PPV_ARGS(&real));
+        if (SUCCEEDED(hr) && real)
+        {
+            // the game's name (if it set one) goes on the real pipeline too
+            UINT n = 0;
+            if (SUCCEEDED(a->GetPrivateData(WKPDID_D3DDebugObjectNameW, &n, NULL)) && n)
+            {
+                std::vector<BYTE> nm(n);
+                if (SUCCEEDED(a->GetPrivateData(WKPDID_D3DDebugObjectNameW, &n, nm.data())))
+                    real->SetPrivateData(WKPDID_D3DDebugObjectNameW, n, nm.data());
+            }
+            Hold(a->key, real, true);
+            InterlockedExchangePointer((void* volatile*)&a->real, real);
+            InterlockedExchange(&a->state, 1);
+            if (a->compute)
+            {
+                LARGE_INTEGER t; QueryPerformanceCounter(&t);
+                InterlockedExchange64(&s_aGuardUntil, t.QuadPart + s_freq * GUARD_AFTER_MS / 1000);
+                InterlockedDecrement(&s_aComputePending);
+            }
+            InterlockedIncrement(&s_aReady);
+        }
+        else
+        {
+            InterlockedExchange(&a->state, 2);
+            if (a->compute) InterlockedDecrement(&s_aComputePending);
+            if (InterlockedIncrement(&s_aFailed) <= 3)
+                PLOG("SHADERS: a stand-in's pipeline failed to compile (0x%08lX) - what it draws stays hidden", (unsigned long)hr);
+        }
+        SetEvent(a->done);
+        LARGE_INTEGER now; QueryPerformanceCounter(&now);
+        LONG us = (LONG)((now.QuadPart - a->made) * 1000000 / s_freq);
+        InterlockedAdd64(&s_aLatTotalUs, us);
+        for (LONG m = s_aLatMaxUs; us > m; m = s_aLatMaxUs)
+            if (InterlockedCompareExchange(&s_aLatMaxUs, us, m) == m) break;
+        AcquireSRWLockExclusive(&s_lock);
+        auto it = s_aPending.find(a->key);
+        if (it != s_aPending.end() && it->second == a) s_aPending.erase(it);
+        ReleaseSRWLockExclusive(&s_lock);
+        a->FreeInputs();
+        a->Release();   // the worker's reference
+    }
+}
+
+// Command lists skipping draws: their pipeline is a stand-in still compiling. Each list
+// is recorded by one thread at a time, so only that thread adds or removes its entry.
+static const int SKIP_SLOTS = 256;
+static void* volatile s_skip[SKIP_SLOTS];
+static volatile LONG s_skipN;
+static bool SkipHas(const void* l)
+{
+    for (int i = 0; i < SKIP_SLOTS; ++i) if (s_skip[i] == l) return true;
+    return false;
+}
+static bool SkipSet(void* l)
+{
+    if (SkipHas(l)) return true;
+    for (int i = 0; i < SKIP_SLOTS; ++i)
+        if (!s_skip[i] && InterlockedCompareExchangePointer(&s_skip[i], l, NULL) == NULL) { InterlockedIncrement(&s_skipN); return true; }
+    InterlockedIncrement(&s_aNoRoom);
+    return false;
+}
+static void SkipClear(const void* l)
+{
+    if (!s_skipN) return;
+    for (int i = 0; i < SKIP_SLOTS; ++i)
+        if (s_skip[i] == l) { InterlockedExchangePointer(&s_skip[i], NULL); InterlockedDecrement(&s_skipN); return; }
+}
+static inline bool Skipping(const void* l) { return s_skipN && SkipHas(l); }
+
+typedef ID3D12GraphicsCommandList CL;
+typedef HRESULT (STDMETHODCALLTYPE* PFN_Close)(CL*);
+typedef HRESULT (STDMETHODCALLTYPE* PFN_Reset)(CL*, ID3D12CommandAllocator*, ID3D12PipelineState*);
+typedef void (STDMETHODCALLTYPE* PFN_ClearState)(CL*, ID3D12PipelineState*);
+typedef void (STDMETHODCALLTYPE* PFN_Draw)(CL*, UINT, UINT, UINT, UINT);
+typedef void (STDMETHODCALLTYPE* PFN_DrawIdx)(CL*, UINT, UINT, UINT, INT, UINT);
+typedef void (STDMETHODCALLTYPE* PFN_SetPSO)(CL*, ID3D12PipelineState*);
+typedef void (STDMETHODCALLTYPE* PFN_ExecInd)(CL*, ID3D12CommandSignature*, UINT, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64);
+typedef void (STDMETHODCALLTYPE* PFN_Mesh)(CL*, UINT, UINT, UINT);
+typedef void (STDMETHODCALLTYPE* PFN_Dispatch)(CL*, UINT, UINT, UINT);
+typedef HRESULT (STDMETHODCALLTYPE* PFN_CCL)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+// The command list types can each have their own code in D3D12Core (direct, bundle,
+// compute): every vtable patched keeps its own originals, found by the list's vtable.
+struct ListOrig
+{
+    void* vt;
+    PFN_Close Close; PFN_Reset Reset; PFN_ClearState ClearState; PFN_Draw Draw; PFN_DrawIdx DrawIdx;
+    PFN_SetPSO SetPSO; PFN_ExecInd ExecInd; PFN_Mesh Mesh; PFN_Dispatch Dispatch;
+};
+static ListOrig s_lo[4];
+static volatile LONG s_nlo;
+static PFN_CCL o_CCL;
+static inline const ListOrig& LO(const CL* l)
+{
+    void* vt = *(void* const*)l;
+    for (LONG i = 1; i < s_nlo; ++i) if (s_lo[i].vt == vt) return s_lo[i];
+    return s_lo[0];
+}
+
+// a stand-in being set: the real pipeline if ready, else skip (or, with no room to skip, wait)
+static ID3D12PipelineState* Settle(CL* l, ID3D12PipelineState* p, bool* skip)
+{
+    *skip = false;
+    if (!IsProxy(p)) { SkipClear(l); return p; }
+    AsyncPso* a = static_cast<AsyncPso*>(p);
+    ID3D12PipelineState* r = RealOf(p, false);
+    if (r) { SkipClear(l); return r; }
+    if (a->state == 2) { SkipSet(l); *skip = true; return NULL; }   // never compiled: what it draws stays hidden
+    if (SkipSet(l)) { *skip = true; return NULL; }
+    r = RealOf(p, true);
+    SkipClear(l);
+    if (!r) { SkipSet(l); *skip = true; }
+    return r;
+}
+
+static void STDMETHODCALLTYPE h_LSetPSO(CL* l, ID3D12PipelineState* p)
+{
+    bool skip;
+    ID3D12PipelineState* r = Settle(l, p, &skip);
+    if (!skip) LO(l).SetPSO(l, r);
+}
+static HRESULT STDMETHODCALLTYPE h_LReset(CL* l, ID3D12CommandAllocator* al, ID3D12PipelineState* p)
+{
+    SkipClear(l);
+    bool skip;
+    ID3D12PipelineState* r = Settle(l, p, &skip);
+    if (!skip) return LO(l).Reset(l, al, r);
+    HRESULT hr = LO(l).Reset(l, al, NULL);
+    if (FAILED(hr)) SkipClear(l);
+    return hr;
+}
+static void STDMETHODCALLTYPE h_LClearState(CL* l, ID3D12PipelineState* p)
+{
+    bool skip;
+    ID3D12PipelineState* r = Settle(l, p, &skip);
+    LO(l).ClearState(l, skip ? NULL : r);
+}
+static HRESULT STDMETHODCALLTYPE h_LClose(CL* l) { SkipClear(l); return LO(l).Close(l); }
+static void STDMETHODCALLTYPE h_LDraw(CL* l, UINT a, UINT b, UINT c, UINT d)
+{
+    if (Skipping(l)) { InterlockedIncrement64(&s_aDrawsSkipped); return; }
+    LO(l).Draw(l, a, b, c, d);
+}
+static void STDMETHODCALLTYPE h_LDrawIdx(CL* l, UINT a, UINT b, UINT c, INT d, UINT e)
+{
+    if (Skipping(l)) { InterlockedIncrement64(&s_aDrawsSkipped); return; }
+    LO(l).DrawIdx(l, a, b, c, d, e);
+}
+static void STDMETHODCALLTYPE h_LExecInd(CL* l, ID3D12CommandSignature* s, UINT n, ID3D12Resource* a, UINT64 ao, ID3D12Resource* c, UINT64 co)
+{
+    if (Skipping(l)) { InterlockedIncrement64(&s_aDrawsSkipped); return; }
+    if (s_asyncCompute && s_asyncGuard)
+    {
+        bool hold = s_aComputePending > 0;
+        if (!hold && s_aGuardUntil) { LARGE_INTEGER t; QueryPerformanceCounter(&t); hold = t.QuadPart < s_aGuardUntil; }
+        if (hold) { InterlockedIncrement64(&s_aIndirectHeld); return; }
+    }
+    LO(l).ExecInd(l, s, n, a, ao, c, co);
+}
+static void STDMETHODCALLTYPE h_LDispatch(CL* l, UINT x, UINT y, UINT z)
+{
+    if (Skipping(l)) { InterlockedIncrement64(&s_aDispatchSkipped); return; }
+    LO(l).Dispatch(l, x, y, z);
+}
+static void STDMETHODCALLTYPE h_LMesh(CL* l, UINT x, UINT y, UINT z)
+{
+    if (Skipping(l)) { InterlockedIncrement64(&s_aDrawsSkipped); return; }
+    LO(l).Mesh(l, x, y, z);
+}
+static HRESULT STDMETHODCALLTYPE h_CCL(ID3D12Device* d, UINT mask, D3D12_COMMAND_LIST_TYPE t, ID3D12CommandAllocator* al,
+                                      ID3D12PipelineState* p, REFIID riid, void** pp)
+{
+    return o_CCL(d, mask, t, al, RealOf(p, true), riid, pp);
+}
+
+// Hooks every command list vtable the device hands out (direct, bundle, compute).
+static bool AsyncInstall(ID3D12Device* dev)
+{
+    void* vts[4] = {};
+    bool mesh[4] = {};
+    int nvt = 0;
+    D3D12_COMMAND_LIST_TYPE types[3] = { D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_BUNDLE, D3D12_COMMAND_LIST_TYPE_COMPUTE };
+    for (auto t : types)
+    {
+        ID3D12CommandAllocator* al = NULL; ID3D12GraphicsCommandList* l = NULL;
+        if (SUCCEEDED(dev->CreateCommandAllocator(t, IID_PPV_ARGS(&al))) &&
+            SUCCEEDED(dev->CreateCommandList(0, t, al, NULL, IID_PPV_ARGS(&l))) && l)
+        {
+            void* vt = *(void**)l;
+            bool have = false;
+            for (int i = 0; i < nvt; ++i) have |= vts[i] == vt;
+            if (!have && nvt < 4)
+            {
+                ID3D12GraphicsCommandList6* l6 = NULL;
+                if (SUCCEEDED(l->QueryInterface(IID_PPV_ARGS(&l6)))) { mesh[nvt] = true; l6->Release(); }
+                vts[nvt++] = vt;
+            }
+            l->Close();
+        }
+        if (l) l->Release();
+        if (al) al->Release();
+    }
+    if (!nvt) { PLOG("SHADERS: couldn't make a command list - stand-ins stay off"); return false; }
+    for (int i = 0; i < nvt; ++i)
+    {
+        void** vt = (void**)vts[i];
+        ListOrig& o = s_lo[i];
+        o.vt = vt;
+        struct { int idx; void* det; void** orig; } s[] = {
+            { VT_L_Close, (void*)h_LClose, (void**)&o.Close }, { VT_L_Reset, (void*)h_LReset, (void**)&o.Reset },
+            { VT_L_ClearState, (void*)h_LClearState, (void**)&o.ClearState },
+            { VT_L_DrawInstanced, (void*)h_LDraw, (void**)&o.Draw }, { VT_L_DrawIndexedInstanced, (void*)h_LDrawIdx, (void**)&o.DrawIdx },
+            { VT_L_SetPipelineState, (void*)h_LSetPSO, (void**)&o.SetPSO }, { VT_L_ExecuteIndirect, (void*)h_LExecInd, (void**)&o.ExecInd },
+            { VT_L_DispatchMesh, (void*)h_LMesh, (void**)&o.Mesh },
+            { s_asyncCompute ? VT_L_Dispatch : -1, (void*)h_LDispatch, (void**)&o.Dispatch },
+        };
+        // the originals first, so a detour never runs without its original
+        for (auto& x : s) if (x.idx >= 0 && (x.idx != VT_L_DispatchMesh || mesh[i])) *x.orig = vt[x.idx];
+        InterlockedExchange(&s_nlo, i + 1);
+        for (auto& x : s)
+        {
+            if (x.idx < 0 || (x.idx == VT_L_DispatchMesh && !mesh[i])) continue;
+            void* orig = NULL;
+            if (!GpPatchSlot(vt, x.idx, x.det, &orig)) { PLOG("SHADERS: couldn't hook the command lists - stand-ins stay off"); return false; }
+        }
+    }
+    void* dorig = NULL;
+    o_CCL = (PFN_CCL)(*(void***)dev)[VT_CreateCommandList];
+    if (!GpPatchSlot(*(void***)dev, VT_CreateCommandList, (void*)h_CCL, &dorig)) return false;
+    PLOG("SHADERS: stand-in pipelines ON%s - %d command list type%s hooked, %d compile threads",
+         s_asyncCompute ? " (compute too)" : "", nvt, nvt == 1 ? "" : "s", s_asyncThreads);
+    return true;
+}
+
+
+// ----------------------------------------------------------------------------
 // Interface (glidepath.cpp)
 // ----------------------------------------------------------------------------
 void PsoSetLog(PFN_Log fn) { s_log = fn; }
@@ -631,6 +1139,22 @@ void PsoInit(const char* ini, const char* dir)
     s_cfg.after   = GetPrivateProfileIntA("Shaders", "PreloadAfter", PRELOAD_AFTER_GAME_PSOS, ini);
     if (s_cfg.after < 0) s_cfg.after = PRELOAD_AFTER_GAME_PSOS;
     s_testIgnoreExe = GetPrivateProfileIntA("Shaders", "TestIgnoreExe", 0, ini);
+    s_async = GetPrivateProfileIntA("Shaders", "Async", 0, ini) ? 1 : 0;
+    s_asyncThreads = GetPrivateProfileIntA("Shaders", "AsyncThreads", 0, ini);
+    if (s_asyncThreads <= 0 || s_asyncThreads > 64)
+    {
+        // default: every logical processor but two, 4-32 - the game's own pipeline work
+        // used ~35 threads at startup in Galactic Racer; with 16 a cold first run kept
+        // stand-ins compiling for up to 40 s (2026-11-30)
+        SYSTEM_INFO si; GetSystemInfo(&si);
+        s_asyncThreads = (int)si.dwNumberOfProcessors - 2;
+        if (s_asyncThreads < 4) s_asyncThreads = 4;
+        if (s_asyncThreads > 32) s_asyncThreads = 32;
+    }
+    s_asyncMaxQueue = GetPrivateProfileIntA("Shaders", "AsyncMaxQueue", 256, ini);
+    s_asyncCompute = GetPrivateProfileIntA("Shaders", "AsyncCompute", 0, ini) ? 1 : 0;
+    s_asyncGuard = GetPrivateProfileIntA("Shaders", "AsyncComputeGuard", 1, ini) ? 1 : 0;
+    if (s_asyncMaxQueue < 1) s_asyncMaxQueue = 256;
     LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_freq = f.QuadPart;
     _snprintf_s(s_path, sizeof(s_path), _TRUNCATE, "%sglidepath_pipelines.bin", dir);
     char exe[MAX_PATH] = {};
@@ -651,6 +1175,21 @@ void PsoDeviceReady(ID3D12Device* dev, PFN_CPS oCPS, PFN_CRS oCRS)
     if (s_dev || !oCPS) return;
     dev->AddRef();
     s_dev = dev; s_oCPS = oCPS; s_oCRS = oCRS;
+    PLOG("config: [Shaders] Async = %d | AsyncCompute = %d (guard %d) | AsyncThreads = %d | AsyncMaxQueue = %d", s_async, s_asyncCompute, s_asyncGuard, s_asyncThreads, s_asyncMaxQueue);
+    if (s_async)
+    {
+        AsyncPso* probe = new AsyncPso();
+        s_proxyVt = *(void**)static_cast<ID3D12PipelineState*>(probe);
+        probe->Release();
+        s_aOrig = oCPS;
+        if (AsyncInstall(dev))
+            for (int i = 0; i < s_asyncThreads; ++i)
+            {
+                HANDLE th = CreateThread(NULL, 0, AsyncWorker, NULL, 0, NULL);
+                if (th) CloseHandle(th);
+            }
+        else s_async = 0;
+    }
     LARGE_INTEGER now; QueryPerformanceCounter(&now); s_t0 = now.QuadPart;
     HANDLE t = CreateThread(NULL, 0, PreloadStart, NULL, 0, NULL);
     if (t) CloseHandle(t);
@@ -713,14 +1252,63 @@ HRESULT PsoCreateStream(ID3D12Device* d, const D3D12_PIPELINE_STATE_STREAM_DESC*
             if (SUCCEEDED(hr)) { InterlockedIncrement(&s_served); return hr; }
         }
     }
-    HRESULT hr = orig(d, desc, riid, pp);
-    InterlockedIncrement(&s_compiled);
-    if (FAILED(hr) || !*pp) return hr;
-    ID3D12PipelineState* pso = NULL;
-    if (s_cfg.hold && SUCCEEDED(((IUnknown*)*pp)->QueryInterface(IID_PPV_ARGS(&pso))) && pso)
+    HRESULT hr = S_OK;
+    bool stoodIn = false;
+    // GLIDEPATH 0.4: a graphics pipeline not held yet - a stand-in at once, compiled in the background
+    // a loading burst (the queue already long): made the normal way, as before - stand-ins are for
+    // the few new pipelines mid-play, not thousands at once (their objects would stay hidden long)
+    bool busy = s_async && s_aQueued >= s_asyncMaxQueue;
+    if (busy) InterlockedIncrement(&s_aBusy);
+    if (s_async && !busy && s_aOrig && d == s_dev &&
+        (riid == __uuidof(ID3D12PipelineState) || riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Pageable) ||
+         riid == __uuidof(ID3D12DeviceChild) || riid == __uuidof(ID3D12Object)))
     {
-        Hold(key, pso, true);
-        pso->Release();
+        AcquireSRWLockExclusive(&s_lock);
+        auto it = s_aPending.find(key);
+        AsyncPso* a = it != s_aPending.end() ? it->second : NULL;
+        if (a) a->AddRef();
+        ReleaseSRWLockExclusive(&s_lock);
+        if (a)
+        {
+            *pp = static_cast<ID3D12PipelineState*>(a);
+            InterlockedIncrement(&s_aShared);
+            return S_OK;   // already recorded with the first request
+        }
+        a = new AsyncPso();
+        if (CopyStream(desc, a))
+        {
+            a->key = key;
+            LARGE_INTEGER now; QueryPerformanceCounter(&now); a->made = now.QuadPart;
+            AcquireSRWLockExclusive(&s_lock);
+            auto ins = s_aPending.emplace(key, a);
+            AsyncPso* other = ins.second ? NULL : ins.first->second;
+            if (other) other->AddRef();
+            ReleaseSRWLockExclusive(&s_lock);
+            if (other) { a->Release(); *pp = static_cast<ID3D12PipelineState*>(other); InterlockedIncrement(&s_aShared); return S_OK; }
+            a->AddRef();   // the worker's
+            AcquireSRWLockExclusive(&s_aqLock);
+            s_aq.push_back(a);
+            InterlockedIncrement(&s_aQueued);
+            ReleaseSRWLockExclusive(&s_aqLock);
+            WakeConditionVariable(&s_aqCv);
+            *pp = static_cast<ID3D12PipelineState*>(a);
+            InterlockedIncrement(&s_aMade);
+            if (a->compute) { InterlockedIncrement(&s_aComputeMade); InterlockedIncrement(&s_aComputePending); }
+            stoodIn = true;
+        }
+        else a->Release();   // compute, or a part it can't copy: made the normal way
+    }
+    if (!stoodIn)
+    {
+        hr = orig(d, desc, riid, pp);
+        InterlockedIncrement(&s_compiled);
+        if (FAILED(hr) || !*pp) return hr;
+        ID3D12PipelineState* pso = NULL;
+        if (s_cfg.hold && SUCCEEDED(((IUnknown*)*pp)->QueryInterface(IID_PPV_ARGS(&pso))) && pso)
+        {
+            Hold(key, pso, true);
+            pso->Release();
+        }
     }
     if (s_cfg.record)
     {
