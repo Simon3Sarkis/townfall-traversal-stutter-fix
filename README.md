@@ -130,6 +130,10 @@ Marked `GLIDEPATH` in the source.
   (`[Shaders] AsyncWithD3D12Mod = 1` forces them on); the recorded pipelines file is moved
   aside only by the game itself (another program that loads the DLL, such as a game's crash
   reporter, could move it while the game was still writing it).
+- 0.4.1, also: the fix binds to the game's own device on the primary GPU (Unreal Engine makes a
+  test device on every adapter first - an integrated GPU, or extra entries Windows lists for
+  the same GPU, were picked up instead); a deadlock that left stand-ins compiling forever is
+  fixed; only objects attached with `SetPrivateDataInterface` wait for the real pipeline.
 
 ## Credits
 
