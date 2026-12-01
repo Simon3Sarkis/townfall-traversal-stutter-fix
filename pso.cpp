@@ -84,6 +84,7 @@ static std::string  s_pending;
 
 static char      s_path[MAX_PATH];
 static UINT64    s_exeSize;
+static UINT64    s_otherExe;        // 0.4.1: the file was recorded by another exe; moved aside only once this one makes a device
 static int       s_testIgnoreExe;   // [Shaders] TestIgnoreExe: testing only - preload another exe's file
 static HANDLE    s_loaded;            // set when the file has been read
 static LONGLONG  s_t0;                // when the device appeared (QPC)
@@ -99,7 +100,7 @@ static LONGLONG s_t0Pre;   // when the preload started (QPC)
 // GLIDEPATH 0.4: stand-in pipelines ([Shaders] Async; see below)
 static int  s_async = 0, s_asyncThreads = 4, s_asyncMaxQueue = 256, s_asyncCompute = 0;
 static PFN_CPS s_aOrig;   // the game's CreatePipelineState (unhooked)
-static volatile LONG s_aMade, s_aShared, s_aReady, s_aFailed, s_aWaits, s_aNoRoom, s_aBusy, s_aQueued;
+static volatile LONG s_aMade, s_aShared, s_aReady, s_aFailed, s_aWaits, s_aNoRoom, s_aBusy, s_aQueued; static volatile LONG s_aPrivate;   // 0.4.1: private data calls passed to the real pipeline
 static volatile LONG64 s_aDrawsSkipped, s_aLatTotalUs, s_aDispatchSkipped;
 static volatile LONG s_aComputeMade;
 // GLIDEPATH 0.4: the indirect guard ([Shaders] AsyncComputeGuard). A skipped compute pass may
@@ -107,6 +108,7 @@ static volatile LONG s_aComputeMade;
 // buffer hung the GPU in Khazan (2026-11-30). While a compute stand-in compiles, and for
 // a moment after it is ready (its first real run), every ExecuteIndirect is held back.
 static int s_asyncGuard = 1;
+static int s_asyncWithMod = 0;   // [Shaders] AsyncWithD3D12Mod (0.4.1)
 static volatile LONG s_aComputePending;
 static volatile LONG64 s_aGuardUntil;   // QPC
 static volatile LONG64 s_aIndirectHeld;
@@ -452,11 +454,12 @@ static void LoadFile()
     UINT64 exe = *(const UINT64*)(b + 8);
     if (exe != s_exeSize && !s_testIgnoreExe)
     {
-        char old[MAX_PATH];
-        _snprintf_s(old, sizeof(old), _TRUNCATE, "%s.old", s_path);
-        MoveFileExA(s_path, old, MOVEFILE_REPLACE_EXISTING);
-        PLOG("SHADERS: the game's exe changed since the pipelines were recorded (%llu -> %llu bytes) - old file kept as .old, recording anew",
-             (unsigned long long)exe, (unsigned long long)s_exeSize);
+        // GLIDEPATH 0.4.1: not moved aside yet. Other programs in the game's folder load
+        // this DLL too - RE4's CrashReport.exe, started when the game crashes - and moving
+        // the file from there, while the game was still writing to it, left the game a new
+        // file of pipelines without their shaders (every one failed to preload next time).
+        // It is moved in PsoDeviceReady, once this exe has shown it is the game.
+        s_otherExe = exe;
         s_fileBuf.clear(); return;
     }
     size_t q = 16, good = 16;
@@ -550,9 +553,9 @@ static DWORD WINAPI WriterThread(LPVOID)
             PLOG("SHADERS: game asked %ld | served at once %ld | compiled by the driver %ld (new to the file %ld, not recordable %ld) | held %zu%s",
                  s_asked, s_served, s_compiled, s_recorded, s_notRecordable, held, pre);
             if (s_async)
-                PLOG("SHADERS: stand-ins %ld (+%ld asked again while compiling) | ready %ld, failed %ld | ready after avg %.0f ms, longest %.0f ms | draws skipped %lld | compute %ld, dispatches skipped %lld, indirect held %lld | waited %ld | no room %ld | made normally (busy) %ld",
+                PLOG("SHADERS: stand-ins %ld (+%ld asked again while compiling) | ready %ld, failed %ld | ready after avg %.0f ms, longest %.0f ms | draws skipped %lld | compute %ld, dispatches skipped %lld, indirect held %lld | waited %ld (private data %ld) | no room %ld | made normally (busy) %ld",
                      s_aMade, s_aShared, s_aReady, s_aFailed, s_aReady + s_aFailed ? s_aLatTotalUs / 1000.0 / (s_aReady + s_aFailed) : 0.0,
-                     s_aLatMaxUs / 1000.0, s_aDrawsSkipped, s_aComputeMade, s_aDispatchSkipped, s_aIndirectHeld, s_aWaits, s_aNoRoom, s_aBusy);
+                     s_aLatMaxUs / 1000.0, s_aDrawsSkipped, s_aComputeMade, s_aDispatchSkipped, s_aIndirectHeld, s_aWaits, s_aPrivate, s_aNoRoom, s_aBusy);
         }
     }
 }
@@ -719,8 +722,15 @@ struct AsyncPso final : ID3D12PipelineState
         if (r == 0) delete this;
         return (ULONG)r;
     }
+    // GLIDEPATH 0.4.1: private data lives on the REAL pipeline. Mods that wrap D3D12
+    // (RE4RS) attach their own objects to pipelines with SetPrivateDataInterface and
+    // expect D3D12's own handling of them; kept on a stand-in, replacing one crashed
+    // RE4 inside D3D12Core (2026-12-01). So these wait for the real pipeline and pass
+    // the call on - the stand-in is then no faster than Option A for that pipeline.
+    // The stand-in's own store is used only if the real pipeline failed to build.
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* size, void* data) override
     {
+        if (ID3D12PipelineState* r = Wait()) return r->GetPrivateData(g, size, data);
         if (!size) return E_INVALIDARG;
         AcquireSRWLockShared(&pdLock);
         HRESULT hr = DXGI_ERROR_NOT_FOUND;
@@ -753,20 +763,22 @@ struct AsyncPso final : ID3D12PipelineState
     }
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT size, const void* data) override
     {
-        HRESULT hr = Put(g, size, data, NULL);
-        if (g == WKPDID_D3DDebugObjectNameW || g == WKPDID_D3DDebugObjectName)
-            if (ID3D12PipelineState* r = real) r->SetPrivateData(g, size, data);
-        return hr;
+        InterlockedIncrement(&s_aPrivate);
+        if (ID3D12PipelineState* r = Wait()) return r->SetPrivateData(g, size, data);
+        return Put(g, size, data, NULL);
     }
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* unk) override
     {
+        InterlockedIncrement(&s_aPrivate);
+        if (ID3D12PipelineState* r = Wait()) return r->SetPrivateDataInterface(g, unk);
         return Put(g, 0, NULL, const_cast<IUnknown*>(unk));
     }
     HRESULT STDMETHODCALLTYPE SetName(LPCWSTR name) override
     {
         if (!name) return E_INVALIDARG;
+        InterlockedIncrement(&s_aPrivate);
+        if (ID3D12PipelineState* r = Wait()) return r->SetName(name);
         Put(WKPDID_D3DDebugObjectNameW, (UINT)((wcslen(name) + 1) * sizeof(wchar_t)), name, NULL);
-        if (ID3D12PipelineState* r = real) r->SetName(name);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** pp) override
@@ -1140,6 +1152,7 @@ void PsoInit(const char* ini, const char* dir)
     if (s_cfg.after < 0) s_cfg.after = PRELOAD_AFTER_GAME_PSOS;
     s_testIgnoreExe = GetPrivateProfileIntA("Shaders", "TestIgnoreExe", 0, ini);
     s_async = GetPrivateProfileIntA("Shaders", "Async", 0, ini) ? 1 : 0;
+    s_asyncWithMod = GetPrivateProfileIntA("Shaders", "AsyncWithD3D12Mod", 0, ini);
     s_asyncThreads = GetPrivateProfileIntA("Shaders", "AsyncThreads", 0, ini);
     if (s_asyncThreads <= 0 || s_asyncThreads > 64)
     {
@@ -1170,12 +1183,66 @@ void PsoInit(const char* ini, const char* dir)
     if (s_cfg.record && (t = CreateThread(NULL, 0, WriterThread, NULL, 0, NULL))) CloseHandle(t);
 }
 
+// GLIDEPATH 0.4.1: stand-ins off when a d3d12.dll mod runs on Windows' own D3D12Core.
+// RE4RS without its optional Agility SDK files (RE4RS\bin\D3D12) attaches its own
+// objects to pipelines and, when one is replaced, calls into D3D12Core about the
+// pipeline - a stand-in isn't a D3D12Core object, and D3D12Core crashes (reported
+// on RE4 2026-12-01, reproduced by renaming that folder). With the Agility files
+// RE4RS takes another path and stand-ins work.
+static bool InSystemDir(const char* path)
+{
+    char sys[MAX_PATH]; UINT n = GetSystemDirectoryA(sys, MAX_PATH);
+    return n && n < MAX_PATH && _strnicmp(path, sys, n) == 0 && (path[n] == '\\' || path[n] == '/');
+}
+
+static bool D3D12ModOnSystemCore(ID3D12Device* dev, char* mod, size_t modN)
+{
+    HMODULE core = NULL; char corePath[MAX_PATH] = "";
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)*(void**)dev, &core) || !GetModuleFileNameA(core, corePath, MAX_PATH))
+        return false;
+    if (!InSystemDir(corePath)) return false;          // an Agility SDK D3D12Core: fine
+    HMODULE mods[1024]; DWORD need = 0;
+    if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &need)) return false;
+    for (DWORD i = 0; i < need / sizeof(HMODULE) && i < 1024; ++i)
+    {
+        char p[MAX_PATH];
+        if (!GetModuleFileNameA(mods[i], p, MAX_PATH)) continue;
+        const char* base = strrchr(p, '\\'); base = base ? base + 1 : p;
+        if (_stricmp(base, "d3d12.dll") == 0 && !InSystemDir(p))
+        { strncpy_s(mod, modN, p, _TRUNCATE); return true; }
+    }
+    return false;
+}
+
+static void WaitLoaded();
 void PsoDeviceReady(ID3D12Device* dev, PFN_CPS oCPS, PFN_CRS oCRS)
 {
     if (s_dev || !oCPS) return;
+    WaitLoaded();   // the file check runs on its own thread at startup
+    if (s_otherExe)
+    {
+        char old[MAX_PATH];
+        _snprintf_s(old, sizeof(old), _TRUNCATE, "%s.old", s_path);
+        MoveFileExA(s_path, old, MOVEFILE_REPLACE_EXISTING);
+        PLOG("SHADERS: the game's exe changed since the pipelines were recorded (%llu -> %llu bytes) - old file kept as .old, recording anew",
+             (unsigned long long)s_otherExe, (unsigned long long)s_exeSize);
+        s_otherExe = 0;
+    }
     dev->AddRef();
     s_dev = dev; s_oCPS = oCPS; s_oCRS = oCRS;
     PLOG("config: [Shaders] Async = %d | AsyncCompute = %d (guard %d) | AsyncThreads = %d | AsyncMaxQueue = %d", s_async, s_asyncCompute, s_asyncGuard, s_asyncThreads, s_asyncMaxQueue);
+    if (s_async && !s_asyncWithMod)
+    {
+        char mod[MAX_PATH] = "";
+        if (D3D12ModOnSystemCore(dev, mod, sizeof(mod)))
+        {
+            s_async = 0;
+            PLOG("SHADERS: stand-in pipelines OFF - a d3d12.dll mod (%s) is running on Windows' own D3D12Core, "
+                 "where stand-ins can crash it (RE4RS: install its optional D3D12 Agility SDK files to use them; "
+                 "[Shaders] AsyncWithD3D12Mod = 1 forces them on). Recording and preloading stay on.", mod);
+        }
+    }
     if (s_async)
     {
         AsyncPso* probe = new AsyncPso();
