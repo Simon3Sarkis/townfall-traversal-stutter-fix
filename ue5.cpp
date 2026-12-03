@@ -118,7 +118,22 @@ void UeApplyEngineIni(const char* glideIni, char* summary, size_t summaryN)
     char dir[MAX_PATH], raw[MAX_PATH];
     _snprintf_s(raw, sizeof(raw), _TRUNCATE, "%s\\%s\\Saved\\Config\\WindowsNoEditor", local, folder);
     if (!GetFullPathNameA(raw, MAX_PATH, dir, NULL)) strcpy_s(dir, sizeof(dir), raw);   // folds the ..\ parts
-    if (GetFileAttributesA(dir) == INVALID_FILE_ATTRIBUTES)
+    // Neither folder there yet (a game never started): UE4 if its paks are WindowsNoEditor
+    // ones (Stellar Blade has no Saved\Config before its first launch).
+    bool ue4Paks = false;
+    {
+        char exe[MAX_PATH], pat[MAX_PATH];
+        DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
+        char* sl = n && n < MAX_PATH ? strrchr(exe, '\\') : NULL;
+        if (sl)
+        {
+            *sl = 0;
+            _snprintf_s(pat, sizeof(pat), _TRUNCATE, "%s\\..\\..\\Content\\Paks\\*-WindowsNoEditor.*", exe);
+            WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA(pat, &fd);
+            if (h != INVALID_HANDLE_VALUE) { ue4Paks = true; FindClose(h); }
+        }
+    }
+    if (GetFileAttributesA(dir) == INVALID_FILE_ATTRIBUTES && !ue4Paks)
     {
         _snprintf_s(raw, sizeof(raw), _TRUNCATE, "%s\\%s\\Saved\\Config\\Windows", local, folder);
         if (!GetFullPathNameA(raw, MAX_PATH, dir, NULL)) strcpy_s(dir, sizeof(dir), raw);
